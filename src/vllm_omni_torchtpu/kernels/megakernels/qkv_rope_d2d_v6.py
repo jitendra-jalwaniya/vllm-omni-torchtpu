@@ -34,7 +34,20 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from .qkv_rope_d2d import _broadcast_1_to_m, _pad_heads_8, _vpu_row_sum
-from .qkv_rope_d2d_v4 import _choose_h_grp
+
+
+def _choose_h_grp(h_part: int, rows: int, override: int | None = None) -> int:
+    if override is not None and override > 0 and h_part % override == 0:
+        return override
+    # Aim for 512 rows per RoPE dot (EP_ROWS=256, H_GRP=2) to halve ps_reg pushes.
+    min_grp = min(h_part, max(1, (512 + rows - 1) // rows))
+    for cand in (2, 4, 8, 1):
+        if cand >= min_grp and h_part % cand == 0:
+            return cand
+    for cand in range(min_grp, h_part + 1):
+        if h_part % cand == 0:
+            return cand
+    return 1
 
 
 def _choose_bk_candidates(dim: int, candidates: tuple[int, ...]) -> int:

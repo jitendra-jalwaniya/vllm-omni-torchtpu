@@ -920,8 +920,6 @@ def qkv_rope_d2d_jax(
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
     collective_id: int = 0,
     interpret: bool = False,
-    use_v4: bool | None = None,
-    use_v5: bool | None = None,
     use_v6: bool | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Run fused LN1+AdaLN1+to_qkv+QKNorm+RoPE+stats+D2D A2A on one shard."""
@@ -981,20 +979,10 @@ def qkv_rope_d2d_jax(
     pair_swap = jnp.asarray(_pair_swap_np(head_dim), dtype=jnp.bfloat16)
     vlen_arr = jnp.atleast_1d(valid_local_len).astype(jnp.int32)
     eff_use_v6 = wan_mk_qkv_v6_enabled() if use_v6 is None else bool(use_v6)
-    eff_use_v5 = wan_mk_qkv_v5_enabled() if use_v5 is None else bool(use_v5)
-    eff_use_v4 = wan_mk_qkv_v4_enabled() if use_v4 is None else bool(use_v4)
     if eff_use_v6:
         from .qkv_rope_d2d_v6 import _run_qkv_rope_d2d_pallas_v6
 
         launcher = _run_qkv_rope_d2d_pallas_v6
-    elif eff_use_v5:
-        from .qkv_rope_d2d_v5 import _run_qkv_rope_d2d_pallas_v5
-
-        launcher = _run_qkv_rope_d2d_pallas_v5
-    elif eff_use_v4:
-        from .qkv_rope_d2d_v4 import _run_qkv_rope_d2d_pallas_v4
-
-        launcher = _run_qkv_rope_d2d_pallas_v4
     else:
         launcher = _run_qkv_rope_d2d_pallas
 
@@ -1042,8 +1030,6 @@ def get_qkv_rope_d2d_op(
     n_sub: int = DEFAULT_N_SUB,
     weight_layout: str = "auto",
     weights_kn: bool = False,
-    use_v4: bool = False,
-    use_v5: bool = False,
     use_v6: bool = False,
 ) -> Any:
     """Build cached ``torch.tpu.pallas.jax_op`` for fused QKV+RoPE+D2D."""
@@ -1108,8 +1094,6 @@ def get_qkv_rope_d2d_op(
                 n_sub=n_sub,
                 weight_layout=weight_layout,
                 weights_kn=weights_kn,
-                use_v4=use_v4,
-                use_v5=use_v5,
                 use_v6=use_v6,
             )
             return (
@@ -1154,7 +1138,7 @@ def get_qkv_rope_d2d_op(
             valid_local_len,
         )
 
-    ver_tag = "v6" if use_v6 else ("v5" if use_v5 else ("v4" if use_v4 else "v3"))
+    ver_tag = "v6" if use_v6 else "v3"
     name = (
         f"pallas::wan_mk_qkv_d2d_{ver_tag}_{outer_size}_{ring_size}_{uly_size}"
         f"_{head_dim}_{block_rows}_{m_sub}_{'kn' if weights_kn else 'nk'}"
@@ -1242,8 +1226,6 @@ def _init_mk_logger() -> logging.Logger:
 _logger = _init_mk_logger()
 
 WAN_MK_QKV_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV"
-WAN_MK_QKV_V4_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_V4"
-WAN_MK_QKV_V5_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_V5"
 WAN_MK_QKV_V6_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_V6"
 WAN_MK_QKV_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_BLOCK_ROWS"
 WAN_MK_QKV_K_CHUNK_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_K_CHUNK"
@@ -1288,16 +1270,6 @@ def _env_flag(name: str, default: bool = False) -> bool:
 def wan_mk_qkv_enabled() -> bool:
     """Whether the fused QKV+RoPE+D2D megakernel is enabled."""
     return _env_flag(WAN_MK_QKV_ENV, False)
-
-
-def wan_mk_qkv_v4_enabled() -> bool:
-    """Whether Track C v4 cross-stage Q->K->V overlapped kernel is enabled."""
-    return _env_flag(WAN_MK_QKV_V4_ENV, False)
-
-
-def wan_mk_qkv_v5_enabled() -> bool:
-    """Whether Track C v5 balanced cross-stage Q->K->V overlapped kernel is enabled."""
-    return _env_flag(WAN_MK_QKV_V5_ENV, False)
 
 
 def wan_mk_qkv_v6_enabled() -> bool:
@@ -1453,18 +1425,14 @@ def wan_self_attention_mk_qkv(
     block_rows, m_sub, k_chunk, n_sub, weight_layout = _mk_qkv_tiling()
     weights_kn = bool(_resolve_to_qkv_kn(attn.to_qkv, dim))
     use_v6 = wan_mk_qkv_v6_enabled()
-    use_v5 = wan_mk_qkv_v5_enabled()
-    use_v4 = wan_mk_qkv_v4_enabled()
     if not _LOGGED_MK_QKV_ACTIVE:
         _LOGGED_MK_QKV_ACTIVE = True
         _logger.info(
             "Track C wan_self_attention_mk_qkv ACTIVE: shape=%s layout=%s "
-            "weights_kn=%s v4=%s v5=%s v6=%s tiling=%s",
+            "weights_kn=%s v6=%s tiling=%s",
             tuple(hidden_states.shape),
             layout,
             weights_kn,
-            use_v4,
-            use_v5,
             use_v6,
             (block_rows, m_sub, k_chunk, n_sub, weight_layout),
         )
@@ -1486,8 +1454,6 @@ def wan_self_attention_mk_qkv(
         n_sub=n_sub,
         weight_layout=weight_layout,
         weights_kn=weights_kn,
-        use_v4=use_v4,
-        use_v5=use_v5,
         use_v6=use_v6,
     )
     q_u, k_u, v_u, stats_u = op(
