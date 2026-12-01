@@ -70,7 +70,6 @@ NUM_LANES = 128
 
 ATTN_V4_ENV = "VLLM_OMNI_TPU_ATTN_V4"
 ATTN_V4_INLINE_TAIL_ENV = "VLLM_OMNI_TPU_ATTN_V4_INLINE_TAIL"
-ATTN_V4_SPLIT_UK_ENV = "VLLM_OMNI_TPU_ATTN_V4_SPLIT_UK"
 ATTN_V4_HOIST_Q_ENV = "VLLM_OMNI_TPU_ATTN_V4_HOIST_Q"
 ATTN_V4_ROLL_INNER_ENV = "VLLM_OMNI_TPU_ATTN_V4_ROLL_INNER"
 ATTN_V4_FIXED_BKV_COMPUTE_ENV = "VLLM_OMNI_TPU_ATTN_V4_FIXED_BKV_COMPUTE"
@@ -176,7 +175,6 @@ def attn_v4_rev_d2d_t_enabled() -> bool:
 @dataclass(frozen=True)
 class _V4KernelConfig:
     inline_tail: bool
-    split_uk: bool
     hoist_q: bool
     roll_inner: bool
     fixed_bkv_compute: int
@@ -251,7 +249,6 @@ def _resolve_v4_config(
     bsizes: BlockSizes,
     *,
     inline_tail: bool | None = None,
-    split_uk: bool | None = None,
     hoist_q: bool | None = None,
     roll_inner: bool | None = None,
     fixed_bkv_compute: int | None = None,
@@ -286,11 +283,6 @@ def _resolve_v4_config(
             _env_flag(ATTN_V4_INLINE_TAIL_ENV, True)
             if inline_tail is None
             else bool(inline_tail)
-        ),
-        split_uk=(
-            _env_flag(ATTN_V4_SPLIT_UK_ENV, False)
-            if split_uk is None
-            else bool(split_uk)
         ),
         hoist_q=(
             _env_flag(ATTN_V4_HOIST_Q_ENV, False) if hoist_q is None else bool(hoist_q)
@@ -954,20 +946,6 @@ def persistent_ring_flash_attention_uly_split_v4(
                         kt_copy.wait_recv()
                         vt_copy.wait_recv()
 
-        def _wait_remote_all(step_cur: Any) -> None:
-            for ci, (lo, _hi) in enumerate(head_chunks):
-
-                @pl.when(step_cur == lo * tiles_per_kvh)
-                def _wa(_ci: int = ci) -> None:
-                    for ck in k_copies[_ci]:
-                        ck.wait_recv()
-                    for cv in v_copies[_ci]:
-                        cv.wait_recv()
-                    if legacy_tail and _ci == 0:
-                        assert kt_copy is not None and vt_copy is not None
-                        kt_copy.wait_recv()
-                        vt_copy.wait_recv()
-
         def _start_q_dma(h_q: Any, qi: Any, slot: Any) -> Any:
             q_off = pl.multiple_of(qi * bq, bq)
             cp = pltpu.make_async_copy(
@@ -1011,14 +989,6 @@ def persistent_ring_flash_attention_uly_split_v4(
             ).wait()
             pltpu.make_async_copy(
                 src_v.at[kv_idx, s_ds, :], v_vmem.at[slot], sem_v.at[slot]
-            ).wait()
-
-        def _wait_kv_slot(src_k: Any, src_v: Any, slot: Any) -> None:
-            pltpu.make_async_copy(
-                src_k.at[0, pl.ds(0, bkv), :], k_vmem.at[slot], sem_k.at[slot]
-            ).wait()
-            pltpu.make_async_copy(
-                src_v.at[0, pl.ds(0, bkv), :], v_vmem.at[slot], sem_v.at[slot]
             ).wait()
 
         def _start_inline_tail_dma(src_k: Any, src_v: Any, kvh: Any, slot: Any):
@@ -1079,123 +1049,6 @@ def persistent_ring_flash_attention_uly_split_v4(
             hop1_start = 0
             tail1_slot = 0
 
-        def _run_hop_split_uk(
-            q_buf: Any,
-            src_k: Any,
-            src_v: Any,
-            src_kt: Any,
-            src_vt: Any,
-            kvh: Any,
-            m_fixed: Any,
-        ) -> None:
-            ck0, cv0 = _start_kv_dma(src_k, src_v, kvh, 0, 0, 0)
-            leg_kt = leg_vt = None
-            if legacy_tail:
-                leg_kt = pltpu.make_async_copy(src_kt.at[kvh], kt_vmem, sem_kt.at[0])
-                leg_vt = pltpu.make_async_copy(src_vt.at[kvh], vt_vmem, sem_vt.at[0])
-                leg_kt.start()
-                leg_vt.start()
-
-            for uk in range(uly_size):
-                start_slot = (uk * full_tiles) & 1
-
-                def _kv_body(j: Any, _: None, _uk: int = uk, _s: int = start_slot):
-                    cur = (_s + j) & 1
-                    nxt = cur ^ 1
-                    _start_kv_dma(src_k, src_v, kvh, _uk, j + 1, nxt)
-                    _wait_kv_slot(src_k, src_v, cur)
-                    _compute_kv_block(
-                        q_buf,
-                        k_vmem.at[cur],
-                        v_vmem.at[cur],
-                        o_sc,
-                        l_sc,
-                        m_fixed,
-                        bq=bq,
-                        bkv=bkv,
-                        bkv_fixed=cfg.fixed_bkv_compute,
-                        num_sq=num_sq,
-                        eff_sq=eff_sq,
-                        score_scale=score_scale,
-                        cfg=cfg,
-                    )
-
-                if full_tiles > 1:
-                    _run_fori(0, full_tiles - 1, _kv_body, None)
-
-                last_j = full_tiles - 1
-                last_slot = (start_slot + last_j) & 1
-                nxt_slot = last_slot ^ 1
-                if uk == 0 and full_tiles == 1:
-                    ck0.wait()
-                    cv0.wait()
-                else:
-                    _wait_kv_slot(src_k, src_v, last_slot)
-
-                t_k_list = t_v_list = None
-                if uk + 1 < uly_size:
-                    _start_kv_dma(src_k, src_v, kvh, uk + 1, 0, nxt_slot)
-                elif use_inline_tail:
-                    t_k_list, t_v_list = _start_inline_tail_dma(
-                        src_k, src_v, kvh, nxt_slot
-                    )
-
-                _compute_kv_block(
-                    q_buf,
-                    k_vmem.at[last_slot],
-                    v_vmem.at[last_slot],
-                    o_sc,
-                    l_sc,
-                    m_fixed,
-                    bq=bq,
-                    bkv=bkv,
-                    bkv_fixed=cfg.fixed_bkv_compute,
-                    num_sq=num_sq,
-                    eff_sq=eff_sq,
-                    score_scale=score_scale,
-                    cfg=cfg,
-                )
-
-                if uk + 1 == uly_size:
-                    if use_inline_tail:
-                        assert t_k_list is not None and t_v_list is not None
-                        for ck in t_k_list:
-                            ck.wait()
-                        for cv in t_v_list:
-                            cv.wait()
-                        _compute_tail_block(
-                            q_buf,
-                            k_vmem.at[nxt_slot],
-                            v_vmem.at[nxt_slot],
-                            o_sc,
-                            l_sc,
-                            m_fixed,
-                            tot_tail=tot_tail,
-                            bkv_fixed=cfg.fixed_bkv_compute,
-                            num_sq=num_sq,
-                            eff_sq=eff_sq,
-                            score_scale=score_scale,
-                            cfg=cfg,
-                        )
-                    elif legacy_tail:
-                        assert leg_kt is not None and leg_vt is not None
-                        leg_kt.wait()
-                        leg_vt.wait()
-                        _compute_tail_block(
-                            q_buf,
-                            kt_vmem,
-                            vt_vmem,
-                            o_sc,
-                            l_sc,
-                            m_fixed,
-                            tot_tail=tot_tail,
-                            bkv_fixed=cfg.fixed_bkv_compute,
-                            num_sq=num_sq,
-                            eff_sq=eff_sq,
-                            score_scale=score_scale,
-                            cfg=cfg,
-                        )
-
         def _run_hop_unified(
             q_buf: Any,
             src_k: Any,
@@ -1255,8 +1108,7 @@ def persistent_ring_flash_attention_uly_split_v4(
         # Prolog: prefetch first Q tile and first Hop-0 K/V block.
         h0, qi0 = _decode_step(0)
         q0_cp = _start_q_dma(h0, qi0, 0)
-        if not cfg.split_uk:
-            _start_kv_dma(k_hbm, v_hbm, 0, 0, 0, hop0_start)
+        _start_kv_dma(k_hbm, v_hbm, 0, 0, 0, hop0_start)
 
         def _run_step(step: Any) -> None:
             cur_q = (step & 1) if cfg.db_q_out else 0
@@ -1291,149 +1143,124 @@ def persistent_ring_flash_attention_uly_split_v4(
                     o_sc[si] = jnp.zeros_like(o_sc[si])
                     l_sc[si] = jnp.zeros_like(l_sc[si])
 
-            if cfg.split_uk:
-                _run_hop_split_uk(
-                    q_vmem.at[cur_q],
-                    k_hbm,
-                    v_hbm,
-                    kt_hbm,
-                    vt_hbm,
-                    kvh,
-                    m_fixed,
-                )
-                _wait_remote_all(step)
-                _run_hop_split_uk(
-                    q_vmem.at[cur_q],
-                    k_rem_hbm,
-                    v_rem_hbm,
-                    kt_rem_hbm,
-                    vt_rem_hbm,
-                    kvh,
-                    m_fixed,
-                )
-            else:
-                q_tile_ref = q_vmem.at[cur_q]
-                leg_kt_l = leg_vt_l = None
-                if legacy_tail:
-                    assert kt_hbm is not None and vt_hbm is not None
-                    leg_kt_l = pltpu.make_async_copy(
-                        kt_hbm.at[kvh], kt_vmem, sem_kt.at[0]
-                    )
-                    leg_vt_l = pltpu.make_async_copy(
-                        vt_hbm.at[kvh], vt_vmem, sem_vt.at[0]
-                    )
-                    leg_kt_l.start()
-                    leg_vt_l.start()
+            q_tile_ref = q_vmem.at[cur_q]
+            leg_kt_l = leg_vt_l = None
+            if legacy_tail:
+                assert kt_hbm is not None and vt_hbm is not None
+                leg_kt_l = pltpu.make_async_copy(kt_hbm.at[kvh], kt_vmem, sem_kt.at[0])
+                leg_vt_l = pltpu.make_async_copy(vt_hbm.at[kvh], vt_vmem, sem_vt.at[0])
+                leg_kt_l.start()
+                leg_vt_l.start()
 
-                _run_hop_unified(
+            _run_hop_unified(
+                q_tile_ref,
+                k_hbm,
+                v_hbm,
+                kvh,
+                hop0_start,
+                m_fixed,
+                step_outer=step,
+                staged_remote=False,
+            )
+
+            _wait_remote_uk(step, 0)
+            _start_kv_dma(k_rem_hbm, v_rem_hbm, kvh, 0, 0, hop1_start)
+
+            leg_kt_r = leg_vt_r = None
+            if legacy_tail:
+                assert leg_kt_l is not None and leg_vt_l is not None
+                assert kt_rem_hbm is not None and vt_rem_hbm is not None
+                leg_kt_l.wait()
+                leg_vt_l.wait()
+                leg_kt_r = pltpu.make_async_copy(
+                    kt_rem_hbm.at[kvh], kt_vmem, sem_kt.at[0]
+                )
+                leg_vt_r = pltpu.make_async_copy(
+                    vt_rem_hbm.at[kvh], vt_vmem, sem_vt.at[0]
+                )
+                leg_kt_r.start()
+                leg_vt_r.start()
+                _compute_tail_block(
                     q_tile_ref,
-                    k_hbm,
-                    v_hbm,
-                    kvh,
-                    hop0_start,
+                    kt_vmem,
+                    vt_vmem,
+                    o_sc,
+                    l_sc,
                     m_fixed,
-                    step_outer=step,
-                    staged_remote=False,
+                    tot_tail=tot_tail,
+                    bkv_fixed=cfg.fixed_bkv_compute,
+                    num_sq=num_sq,
+                    eff_sq=eff_sq,
+                    score_scale=score_scale,
+                    cfg=cfg,
                 )
-
-                _wait_remote_uk(step, 0)
-                _start_kv_dma(k_rem_hbm, v_rem_hbm, kvh, 0, 0, hop1_start)
-
-                leg_kt_r = leg_vt_r = None
-                if legacy_tail:
-                    assert leg_kt_l is not None and leg_vt_l is not None
-                    assert kt_rem_hbm is not None and vt_rem_hbm is not None
-                    leg_kt_l.wait()
-                    leg_vt_l.wait()
-                    leg_kt_r = pltpu.make_async_copy(
-                        kt_rem_hbm.at[kvh], kt_vmem, sem_kt.at[0]
-                    )
-                    leg_vt_r = pltpu.make_async_copy(
-                        vt_rem_hbm.at[kvh], vt_vmem, sem_vt.at[0]
-                    )
-                    leg_kt_r.start()
-                    leg_vt_r.start()
-                    _compute_tail_block(
-                        q_tile_ref,
-                        kt_vmem,
-                        vt_vmem,
-                        o_sc,
-                        l_sc,
-                        m_fixed,
-                        tot_tail=tot_tail,
-                        bkv_fixed=cfg.fixed_bkv_compute,
-                        num_sq=num_sq,
-                        eff_sq=eff_sq,
-                        score_scale=score_scale,
-                        cfg=cfg,
-                    )
-                elif use_inline_tail:
-                    _wait_inline_tail_dma(k_hbm, v_hbm, kvh, tail0_slot)
-                    _compute_tail_block(
-                        q_tile_ref,
-                        k_vmem.at[tail0_slot],
-                        v_vmem.at[tail0_slot],
-                        o_sc,
-                        l_sc,
-                        m_fixed,
-                        tot_tail=tot_tail,
-                        bkv_fixed=cfg.fixed_bkv_compute,
-                        num_sq=num_sq,
-                        eff_sq=eff_sq,
-                        score_scale=score_scale,
-                        cfg=cfg,
-                    )
-
-                _run_hop_unified(
+            elif use_inline_tail:
+                _wait_inline_tail_dma(k_hbm, v_hbm, kvh, tail0_slot)
+                _compute_tail_block(
                     q_tile_ref,
-                    k_rem_hbm,
-                    v_rem_hbm,
-                    kvh,
-                    hop1_start,
+                    k_vmem.at[tail0_slot],
+                    v_vmem.at[tail0_slot],
+                    o_sc,
+                    l_sc,
                     m_fixed,
-                    step_outer=step,
-                    staged_remote=True,
+                    tot_tail=tot_tail,
+                    bkv_fixed=cfg.fixed_bkv_compute,
+                    num_sq=num_sq,
+                    eff_sq=eff_sq,
+                    score_scale=score_scale,
+                    cfg=cfg,
                 )
 
-                @pl.when(step + 1 < total_q_tiles)
-                def _pref_next_step_kv0():
-                    next_kvh = lax.div(step + 1, tiles_per_kvh)
-                    _start_kv_dma(k_hbm, v_hbm, next_kvh, 0, 0, hop0_start)
+            _run_hop_unified(
+                q_tile_ref,
+                k_rem_hbm,
+                v_rem_hbm,
+                kvh,
+                hop1_start,
+                m_fixed,
+                step_outer=step,
+                staged_remote=True,
+            )
 
-                if legacy_tail:
-                    assert leg_kt_r is not None and leg_vt_r is not None
-                    leg_kt_r.wait()
-                    leg_vt_r.wait()
-                    _compute_tail_block(
-                        q_tile_ref,
-                        kt_vmem,
-                        vt_vmem,
-                        o_sc,
-                        l_sc,
-                        m_fixed,
-                        tot_tail=tot_tail,
-                        bkv_fixed=cfg.fixed_bkv_compute,
-                        num_sq=num_sq,
-                        eff_sq=eff_sq,
-                        score_scale=score_scale,
-                        cfg=cfg,
-                    )
-                elif use_inline_tail:
-                    _wait_inline_tail_dma(k_rem_hbm, v_rem_hbm, kvh, tail1_slot)
-                    _compute_tail_block(
-                        q_tile_ref,
-                        k_vmem.at[tail1_slot],
-                        v_vmem.at[tail1_slot],
-                        o_sc,
-                        l_sc,
-                        m_fixed,
-                        tot_tail=tot_tail,
-                        bkv_fixed=cfg.fixed_bkv_compute,
-                        num_sq=num_sq,
-                        eff_sq=eff_sq,
-                        score_scale=score_scale,
-                        cfg=cfg,
-                    )
+            @pl.when(step + 1 < total_q_tiles)
+            def _pref_next_step_kv0():
+                next_kvh = lax.div(step + 1, tiles_per_kvh)
+                _start_kv_dma(k_hbm, v_hbm, next_kvh, 0, 0, hop0_start)
+
+            if legacy_tail:
+                assert leg_kt_r is not None and leg_vt_r is not None
+                leg_kt_r.wait()
+                leg_vt_r.wait()
+                _compute_tail_block(
+                    q_tile_ref,
+                    kt_vmem,
+                    vt_vmem,
+                    o_sc,
+                    l_sc,
+                    m_fixed,
+                    tot_tail=tot_tail,
+                    bkv_fixed=cfg.fixed_bkv_compute,
+                    num_sq=num_sq,
+                    eff_sq=eff_sq,
+                    score_scale=score_scale,
+                    cfg=cfg,
+                )
+            elif use_inline_tail:
+                _wait_inline_tail_dma(k_rem_hbm, v_rem_hbm, kvh, tail1_slot)
+                _compute_tail_block(
+                    q_tile_ref,
+                    k_vmem.at[tail1_slot],
+                    v_vmem.at[tail1_slot],
+                    o_sc,
+                    l_sc,
+                    m_fixed,
+                    tot_tail=tot_tail,
+                    bkv_fixed=cfg.fixed_bkv_compute,
+                    num_sq=num_sq,
+                    eff_sq=eff_sq,
+                    score_scale=score_scale,
+                    cfg=cfg,
+                )
 
             if cfg.db_q_out:
 

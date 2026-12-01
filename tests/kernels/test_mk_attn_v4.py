@@ -234,7 +234,7 @@ def test_block_kv_override(monkeypatch):
             "bkv_compute_in": 256,
             "roll_inner": False,
         },
-        {"sub_q": 0, "fixed_bkv_compute": 512, "split_uk": False, "inline_tail": False},
+        {"sub_q": 0, "fixed_bkv_compute": 512, "inline_tail": False},
     ],
 )
 def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
@@ -242,7 +242,6 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
     ref = _baseline_3d(q, k, v)
     cfg = _V4KernelConfig(
         inline_tail=cfg_kwargs.get("inline_tail", True),
-        split_uk=cfg_kwargs.get("split_uk", True),
         hoist_q=True,
         roll_inner=cfg_kwargs.get("roll_inner", True),
         fixed_bkv_compute=cfg_kwargs["fixed_bkv_compute"],
