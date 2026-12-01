@@ -669,7 +669,7 @@ def _pack_vae_weights(vae: Any) -> tuple[torch.Tensor, ...] | None:
         tmap[f"u3.r{ri}.nk2"] = pack_conv3d_oidhw_to_nk(c2[0])
         tmap[f"u3.r{ri}.b2"] = c2[1].contiguous()
 
-    # norm_out + conv_out (allow_out_slice handles DIST_CONV_OUT_LANE_PAD=1)
+    # norm_out + conv_out (allow_out_slice handles lane-padded conv_out weights)
     gno = _extract_rms_gamma_f32s(decoder.norm_out, 96)
     co = _extract_conv_wb(
         decoder.conv_out, expected_shape=(3, 96, 3, 3, 3), allow_out_slice=True
