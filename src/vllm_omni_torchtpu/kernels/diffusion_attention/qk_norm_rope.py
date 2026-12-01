@@ -17,10 +17,8 @@ Wan's self-attention normalizes q and k with an RMSNorm over all
 ``heads * head_dim`` channels, then rotates interleaved (even, odd) channel
 pairs of every head. This kernel reads the q and k column blocks of the
 fused QKV projection output once and writes the normalized, rotated q and k
-once, either in row-major ``(T, H * D)`` (``qk_norm_rope``) or directly in
-head-major ``(B, H, S, D)`` (``qk_norm_rope_bhsd``), eliminating the separate
-``(B, S, H, D) -> (B, H, S, D)`` physical relayout copies ahead of Ulysses
-all-to-all and flash attention.
+once in row-major ``(T, H * D)`` (``qk_norm_rope``) or head-major
+``(B, H, S, D)`` with 1-pass ring stats (``qkv_norm_rope_bhsd_with_stats``).
 
 Per row of q (and k), with ``C = heads * head_dim``::
 
@@ -46,7 +44,6 @@ from jax.experimental.pallas import tpu as pltpu
 NUM_SUBLANES = 8
 NUM_LANES = 128
 DEFAULT_BLOCK_ROWS = 256
-DEFAULT_QKV_BLOCK_ROWS = 384
 DEFAULT_QKV_STATS_BLOCK_ROWS = 384
 DEFAULT_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 _VMEM_VALIDATED_TPU_KINDS = ("7x", "v6")
@@ -123,54 +120,6 @@ def _kernel(
             if scale != 1.0:
                 out_f32 = out_f32 * jnp.float32(scale)
             o_ref[:, sl] = out_f32.astype(o_ref.dtype)
-
-
-def _kernel_bhsd(
-    q_ref: jax.Ref,
-    k_ref: jax.Ref,
-    wq_ref: jax.Ref,
-    wk_ref: jax.Ref,
-    cos_ref: jax.Ref,
-    sin_ref: jax.Ref,
-    p_ref: jax.Ref,
-    q_out_ref: jax.Ref,
-    k_out_ref: jax.Ref,
-    *,
-    eps: float,
-    head_dim: int,
-    num_heads: int,
-    head_block: int,
-    q_scale: float = 1.0,
-    k_scale: float = 1.0,
-) -> None:
-    blk = pl.program_id(2) if head_block < num_heads else 0
-    cos = cos_ref[0].astype(jnp.float32)
-    sin = sin_ref[0].astype(jnp.float32)
-    inv_dim = 1.0 / (head_dim * num_heads)
-    all_heads = [slice(h * head_dim, (h + 1) * head_dim) for h in range(num_heads)]
-    for x_ref, w_ref, o_ref, scale in (
-        (q_ref, wq_ref, q_out_ref, q_scale),
-        (k_ref, wk_ref, k_out_ref, k_scale),
-    ):
-        sum_sq = sum(
-            jnp.sum(jnp.square(x_ref[0, :, sl].astype(jnp.float32)), -1, keepdims=True)
-            for sl in all_heads
-        )
-        inv_rms = jax.lax.rsqrt(sum_sq * inv_dim + eps)
-        for i in range(head_block):
-            if head_block == num_heads:
-                x = x_ref[0, :, all_heads[i]].astype(jnp.float32)
-            else:
-                offset = pl.multiple_of((blk * head_block + i) * head_dim, head_dim)
-                x = x_ref[0, :, pl.ds(offset, head_dim)].astype(jnp.float32)
-            y = (x * inv_rms * w_ref[i, 0:1, :].astype(jnp.float32)).astype(
-                jnp.bfloat16
-            )
-            swapped = jnp.dot(y, p_ref[...], preferred_element_type=jnp.float32)
-            out_f32 = y.astype(jnp.float32) * cos + swapped * sin
-            if scale != 1.0:
-                out_f32 = out_f32 * jnp.float32(scale)
-            o_ref[0, i] = out_f32.astype(o_ref.dtype)
 
 
 @functools.partial(
@@ -253,185 +202,6 @@ def qk_norm_rope(
     )
 
 
-@functools.partial(
-    jax.jit,
-    static_argnames=(
-        "eps",
-        "head_dim",
-        "block_rows",
-        "head_block",
-        "q_scale",
-        "k_scale",
-        "vmem_limit_bytes",
-        "interpret",
-    ),
-)
-def qk_norm_rope_bhsd(
-    qkv: jax.Array,
-    wq: jax.Array,
-    wk: jax.Array,
-    cos: jax.Array,
-    sin: jax.Array,
-    *,
-    eps: float,
-    head_dim: int,
-    block_rows: int = DEFAULT_BLOCK_ROWS,
-    head_block: int | None = None,
-    q_scale: float = 1.0,
-    k_scale: float = 1.0,
-    vmem_limit_bytes: int | None = None,
-    interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
-    """Normalized, rotated ``(q, k)`` emitted directly in ``(B, H, S, D)``."""
-    if head_dim % NUM_LANES != 0:
-        raise ValueError(
-            f"qk_norm_rope_bhsd requires head_dim to be a multiple of {NUM_LANES}, "
-            f"got {head_dim}."
-        )
-    if block_rows <= 0 or block_rows % NUM_SUBLANES != 0:
-        raise ValueError(
-            f"block_rows must be a positive multiple of {NUM_SUBLANES}, "
-            f"got {block_rows}."
-        )
-    batch, seq_len, three_dim = qkv.shape
-    dim = three_dim // 3
-    num_heads = dim // head_dim
-    eff_head_block = num_heads if head_block is None else head_block
-    if eff_head_block <= 0 or num_heads % eff_head_block != 0:
-        raise ValueError(
-            f"head_block ({eff_head_block}) must be positive and divide "
-            f"num_heads ({num_heads})."
-        )
-    if cos.ndim == 2:
-        cos = cos[None, :, :]
-    if sin.ndim == 2:
-        sin = sin[None, :, :]
-    cos_batch = cos.shape[0]
-    sin_batch = sin.shape[0]
-
-    out = jax.ShapeDtypeStruct((batch, num_heads, seq_len, head_dim), qkv.dtype)
-    vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
-    wq_3d = jnp.broadcast_to(
-        wq.reshape(num_heads, 1, head_dim), (num_heads, NUM_SUBLANES, head_dim)
-    )
-    wk_3d = jnp.broadcast_to(
-        wk.reshape(num_heads, 1, head_dim), (num_heads, NUM_SUBLANES, head_dim)
-    )
-    return pl.pallas_call(
-        functools.partial(
-            _kernel_bhsd,
-            eps=eps,
-            head_dim=head_dim,
-            num_heads=num_heads,
-            head_block=eff_head_block,
-            q_scale=q_scale,
-            k_scale=k_scale,
-        ),
-        grid=(batch, pl.cdiv(seq_len, block_rows), num_heads // eff_head_block),
-        in_specs=[
-            pl.BlockSpec((1, block_rows, dim), lambda b, s, h: (b, s, 0)),
-            pl.BlockSpec((1, block_rows, dim), lambda b, s, h: (b, s, 1)),
-            pl.BlockSpec(
-                (eff_head_block, NUM_SUBLANES, head_dim), lambda b, s, h: (h, 0, 0)
-            ),
-            pl.BlockSpec(
-                (eff_head_block, NUM_SUBLANES, head_dim), lambda b, s, h: (h, 0, 0)
-            ),
-            pl.BlockSpec(
-                (1, block_rows, head_dim),
-                lambda b, s, h: (0 if cos_batch == 1 else b, s, 0),
-            ),
-            pl.BlockSpec(
-                (1, block_rows, head_dim),
-                lambda b, s, h: (0 if sin_batch == 1 else b, s, 0),
-            ),
-            pl.BlockSpec((head_dim, head_dim), lambda b, s, h: (0, 0)),
-        ],
-        out_specs=[
-            pl.BlockSpec(
-                (1, eff_head_block, block_rows, head_dim), lambda b, s, h: (b, h, s, 0)
-            ),
-            pl.BlockSpec(
-                (1, eff_head_block, block_rows, head_dim), lambda b, s, h: (b, h, s, 0)
-            ),
-        ],
-        out_shape=[out, out],
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel", "parallel", "arbitrary"),
-            vmem_limit_bytes=vmem_limit,
-        ),
-        interpret=interpret,
-    )(
-        qkv,
-        qkv,
-        wq_3d,
-        wk_3d,
-        cos,
-        sin,
-        jnp.asarray(_pair_swap(head_dim), jnp.bfloat16),
-    )
-
-
-def _kernel_qkv_bhsd(
-    q_ref,
-    k_ref,
-    v_ref,
-    wq_ref,
-    wk_ref,
-    cos_ref,
-    sin_ref,
-    p_ref,
-    q_out_ref,
-    k_out_ref,
-    v_out_ref,
-    *,
-    eps: float,
-    head_dim: int,
-    num_heads: int,
-    head_block: int,
-    q_scale: float,
-    k_scale: float,
-):
-    """Fused Q/K RMSNorm + RoPE + V BHSD copy directly into ``(B, H, S, D)``."""
-    dim = num_heads * head_dim
-    inv_dim = jnp.float32(1.0 / dim)
-    cos = cos_ref[0].astype(jnp.float32)
-    sin = sin_ref[0].astype(jnp.float32)
-    all_heads = tuple(pl.ds(h * head_dim, head_dim) for h in range(num_heads))
-    blk = pl.program_id(2)
-
-    for i in range(head_block):
-        if head_block == num_heads:
-            v_out_ref[0, i] = v_ref[0, :, all_heads[i]]
-        else:
-            offset = pl.multiple_of((blk * head_block + i) * head_dim, head_dim)
-            v_out_ref[0, i] = v_ref[0, :, pl.ds(offset, head_dim)]
-
-    for x_ref, w_ref, o_ref, scale in (
-        (q_ref, wq_ref, q_out_ref, q_scale),
-        (k_ref, wk_ref, k_out_ref, k_scale),
-    ):
-        sum_sq = sum(
-            jnp.sum(jnp.square(x_ref[0, :, sl].astype(jnp.float32)), -1, keepdims=True)
-            for sl in all_heads
-        )
-        inv_rms = jax.lax.rsqrt(sum_sq * inv_dim + eps)
-        for i in range(head_block):
-            if head_block == num_heads:
-                x = x_ref[0, :, all_heads[i]].astype(jnp.float32)
-            else:
-                offset = pl.multiple_of((blk * head_block + i) * head_dim, head_dim)
-                x = x_ref[0, :, pl.ds(offset, head_dim)].astype(jnp.float32)
-            y = (x * inv_rms * w_ref[i, 0:1, :].astype(jnp.float32)).astype(
-                jnp.bfloat16
-            )
-            swapped = jnp.dot(y, p_ref[...], preferred_element_type=jnp.float32)
-            out_f32 = y.astype(jnp.float32) * cos + swapped * sin
-            if scale != 1.0:
-                out_f32 = out_f32 * jnp.float32(scale)
-            o_ref[0, i] = out_f32.astype(o_ref.dtype)
-
-
 def _cap_qkv_block_rows(
     block_rows: int,
     *,
@@ -452,146 +222,6 @@ def _cap_qkv_block_rows(
         if max_rows >= NUM_SUBLANES:
             eff = min(eff, max_rows)
     return max(NUM_SUBLANES, eff)
-
-
-@functools.partial(
-    jax.jit,
-    static_argnames=(
-        "eps",
-        "head_dim",
-        "block_rows",
-        "head_block",
-        "q_scale",
-        "k_scale",
-        "vmem_limit_bytes",
-        "interpret",
-    ),
-)
-def qkv_norm_rope_bhsd(
-    qkv: jax.Array,
-    wq: jax.Array,
-    wk: jax.Array,
-    cos: jax.Array,
-    sin: jax.Array,
-    *,
-    eps: float,
-    head_dim: int,
-    block_rows: int = DEFAULT_QKV_BLOCK_ROWS,
-    head_block: int | None = None,
-    q_scale: float = 1.0,
-    k_scale: float = 1.0,
-    vmem_limit_bytes: int | None = None,
-    interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Normalized, rotated ``(q, k)`` + transposed ``v`` in ``(B, H, S, D)``."""
-    if head_dim % NUM_LANES != 0:
-        raise ValueError(
-            f"qkv_norm_rope_bhsd requires head_dim to be a multiple of {NUM_LANES}, "
-            f"got {head_dim}."
-        )
-    if block_rows <= 0 or block_rows % NUM_SUBLANES != 0:
-        raise ValueError(
-            f"block_rows must be a positive multiple of {NUM_SUBLANES}, "
-            f"got {block_rows}."
-        )
-    batch, seq_len, three_dim = qkv.shape
-    dim = three_dim // 3
-    num_heads = dim // head_dim
-    eff_head_block = num_heads if head_block is None else head_block
-    if eff_head_block <= 0 or num_heads % eff_head_block != 0:
-        raise ValueError(
-            f"head_block ({eff_head_block}) must be positive and divide "
-            f"num_heads ({num_heads})."
-        )
-    if cos.ndim == 2:
-        cos = cos[None, :, :]
-    if sin.ndim == 2:
-        sin = sin[None, :, :]
-    cos_batch = cos.shape[0]
-    sin_batch = sin.shape[0]
-
-    vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
-    eff_block_rows = _cap_qkv_block_rows(
-        block_rows,
-        seq_len=seq_len,
-        dim=dim,
-        itemsize=qkv.dtype.itemsize,
-        vmem_limit_bytes=vmem_limit,
-    )
-    out = jax.ShapeDtypeStruct((batch, num_heads, seq_len, head_dim), qkv.dtype)
-    wq_3d = jnp.broadcast_to(
-        wq.reshape(num_heads, 1, head_dim), (num_heads, NUM_SUBLANES, head_dim)
-    )
-    wk_3d = jnp.broadcast_to(
-        wk.reshape(num_heads, 1, head_dim), (num_heads, NUM_SUBLANES, head_dim)
-    )
-    compiler_kwargs: dict[str, object] = {
-        "dimension_semantics": ("parallel", "parallel", "arbitrary"),
-        "vmem_limit_bytes": vmem_limit,
-    }
-    if not interpret:
-        compiler_kwargs["skip_device_barrier"] = True
-        if seq_len % eff_block_rows == 0:
-            compiler_kwargs["disable_bounds_checks"] = True
-
-    return pl.pallas_call(
-        functools.partial(
-            _kernel_qkv_bhsd,
-            eps=eps,
-            head_dim=head_dim,
-            num_heads=num_heads,
-            head_block=eff_head_block,
-            q_scale=q_scale,
-            k_scale=k_scale,
-        ),
-        grid=(batch, pl.cdiv(seq_len, eff_block_rows), num_heads // eff_head_block),
-        in_specs=[
-            pl.BlockSpec((1, eff_block_rows, dim), lambda b, s, h: (b, s, 0)),
-            pl.BlockSpec((1, eff_block_rows, dim), lambda b, s, h: (b, s, 1)),
-            pl.BlockSpec((1, eff_block_rows, dim), lambda b, s, h: (b, s, 2)),
-            pl.BlockSpec(
-                (eff_head_block, NUM_SUBLANES, head_dim), lambda b, s, h: (h, 0, 0)
-            ),
-            pl.BlockSpec(
-                (eff_head_block, NUM_SUBLANES, head_dim), lambda b, s, h: (h, 0, 0)
-            ),
-            pl.BlockSpec(
-                (1, eff_block_rows, head_dim),
-                lambda b, s, h: (0 if cos_batch == 1 else b, s, 0),
-            ),
-            pl.BlockSpec(
-                (1, eff_block_rows, head_dim),
-                lambda b, s, h: (0 if sin_batch == 1 else b, s, 0),
-            ),
-            pl.BlockSpec((head_dim, head_dim), lambda b, s, h: (0, 0)),
-        ],
-        out_specs=[
-            pl.BlockSpec(
-                (1, eff_head_block, eff_block_rows, head_dim),
-                lambda b, s, h: (b, h, s, 0),
-            ),
-            pl.BlockSpec(
-                (1, eff_head_block, eff_block_rows, head_dim),
-                lambda b, s, h: (b, h, s, 0),
-            ),
-            pl.BlockSpec(
-                (1, eff_head_block, eff_block_rows, head_dim),
-                lambda b, s, h: (b, h, s, 0),
-            ),
-        ],
-        out_shape=[out, out, out],
-        compiler_params=pltpu.CompilerParams(**compiler_kwargs),
-        interpret=interpret,
-    )(
-        qkv,
-        qkv,
-        qkv,
-        wq_3d,
-        wk_3d,
-        cos,
-        sin,
-        jnp.asarray(_pair_swap(head_dim), jnp.bfloat16),
-    )
 
 
 def _kernel_qkv_bhsd_stats(
@@ -813,7 +443,7 @@ def qkv_norm_rope_bhsd_with_stats(
     vmem_limit_bytes: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """``qkv_norm_rope_bhsd`` plus packed ``f32[B, H, 2*D]`` 1-pass ring stats.
+    """Fused head-major QKV RMSNorm + RoPE + packed ``f32[B, H, 2*D]`` stats.
 
     ``valid_local_len`` is an ``int32[1]`` (or scalar) runtime tensor giving the
     number of valid local tokens ``in [0, S_local]`` on this rank, loaded via

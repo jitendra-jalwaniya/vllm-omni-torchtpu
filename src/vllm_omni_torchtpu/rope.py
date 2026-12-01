@@ -44,12 +44,8 @@ import torch
 from torch_tpu._internal import pallas
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import (
-    DEFAULT_BLOCK_ROWS,
-    DEFAULT_QKV_BLOCK_ROWS,
     DEFAULT_QKV_STATS_BLOCK_ROWS,
     qk_norm_rope,
-    qk_norm_rope_bhsd,
-    qkv_norm_rope_bhsd,
     qkv_norm_rope_bhsd_with_stats,
 )
 
@@ -57,8 +53,6 @@ LOG2_E = 1.4426950408889634
 WAN_QKNORM_BHSD_ENV = "VLLM_OMNI_TPU_WAN_QKNORM_BHSD"
 WAN_QKV_BHSD_ENV = "VLLM_OMNI_TPU_WAN_QKV_BHSD"
 WAN_QKV_PRECOMPUTE_STATS_ENV = "VLLM_OMNI_TPU_WAN_QKV_PRECOMPUTE_STATS"
-WAN_QKV_STATS_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_QKV_STATS_BLOCK_ROWS"
-WAN_QKNORM_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_QKNORM_BLOCK_ROWS"
 WAN_PRESCALE_QK_ENV = "VLLM_OMNI_TPU_WAN_PRESCALE_QK"
 # Signals ulysses_bhsd / ring_ulysses_bhsd not to double-wrap WanSelfAttention.forward.
 CALLS_ULYSSES_BHSD = True
@@ -83,21 +77,6 @@ def _wan_qkv_precompute_stats_enabled() -> bool:
 
 def _wan_prescale_qk_enabled() -> bool:
     return _env_enabled(WAN_PRESCALE_QK_ENV)
-
-
-def _wan_qknorm_block_rows() -> int:
-    raw = os.environ.get(WAN_QKNORM_BLOCK_ROWS_ENV, "").strip()
-    return int(raw) if raw else DEFAULT_BLOCK_ROWS
-
-
-def _wan_qkv_block_rows() -> int:
-    raw = os.environ.get(WAN_QKNORM_BLOCK_ROWS_ENV, "").strip()
-    return int(raw) if raw else DEFAULT_QKV_BLOCK_ROWS
-
-
-def _wan_qkv_stats_block_rows() -> int:
-    raw = os.environ.get(WAN_QKV_STATS_BLOCK_ROWS_ENV, "").strip()
-    return int(raw) if raw else DEFAULT_QKV_STATS_BLOCK_ROWS
 
 
 @functools.cache
@@ -228,198 +207,6 @@ def _qk_norm_rope_op():
     def fake(qkv, wq, wk, cos, sin, eps, head_dim):
         shape = (qkv.shape[0], qkv.shape[1] // 3)
         return qkv.new_empty(shape), qkv.new_empty(shape)
-
-    op.register_fake(fake)
-    return op
-
-
-@run_once
-def _qk_norm_rope_prescaled_op():
-    """Builds the torch custom op for ``qk_norm_rope`` with FP32 ``q_scale``."""
-
-    def wan_qk_norm_rope_prescaled(
-        qkv: jax.Array,
-        wq: jax.Array,
-        wk: jax.Array,
-        cos: jax.Array,
-        sin: jax.Array,
-        eps: float,
-        head_dim: int,
-        q_scale: float,
-    ) -> tuple[jax.Array, jax.Array]:
-        return qk_norm_rope(
-            qkv,
-            wq,
-            wk,
-            cos,
-            sin,
-            eps=eps,
-            head_dim=head_dim,
-            q_scale=q_scale,
-            k_scale=1.0,
-        )
-
-    op = pallas.jax_op("pallas::wan_qk_norm_rope_prescaled", wan_qk_norm_rope_prescaled)
-
-    def fake(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
-        shape = (qkv.shape[0], qkv.shape[1] // 3)
-        return qkv.new_empty(shape), qkv.new_empty(shape)
-
-    op.register_fake(fake)
-    return op
-
-
-@functools.cache
-def _qk_norm_rope_bhsd_op(
-    block_rows: int = DEFAULT_BLOCK_ROWS, prescaled: bool = False
-):
-    """Builds the torch custom op emitting ``(B, H, S, D)`` directly from Pallas."""
-    suffix = "" if block_rows == DEFAULT_BLOCK_ROWS else f"_br{block_rows}"
-    if prescaled:
-
-        def wan_qk_norm_rope_bhsd_prescaled(
-            qkv: jax.Array,
-            wq: jax.Array,
-            wk: jax.Array,
-            cos: jax.Array,
-            sin: jax.Array,
-            eps: float,
-            head_dim: int,
-            q_scale: float,
-        ) -> tuple[jax.Array, jax.Array]:
-            return qk_norm_rope_bhsd(
-                qkv,
-                wq,
-                wk,
-                cos,
-                sin,
-                eps=eps,
-                head_dim=head_dim,
-                block_rows=block_rows,
-                q_scale=q_scale,
-                k_scale=1.0,
-            )
-
-        op = pallas.jax_op(
-            f"pallas::wan_qk_norm_rope_bhsd{suffix}_prescaled",
-            wan_qk_norm_rope_bhsd_prescaled,
-        )
-
-        def fake_prescaled(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
-            batch, seq, three_dim = qkv.shape
-            num_heads = (three_dim // 3) // head_dim
-            shape = (batch, num_heads, seq, head_dim)
-            return qkv.new_empty(shape), qkv.new_empty(shape)
-
-        op.register_fake(fake_prescaled)
-        return op
-
-    def wan_qk_norm_rope_bhsd(
-        qkv: jax.Array,
-        wq: jax.Array,
-        wk: jax.Array,
-        cos: jax.Array,
-        sin: jax.Array,
-        eps: float,
-        head_dim: int,
-    ) -> tuple[jax.Array, jax.Array]:
-        return qk_norm_rope_bhsd(
-            qkv,
-            wq,
-            wk,
-            cos,
-            sin,
-            eps=eps,
-            head_dim=head_dim,
-            block_rows=block_rows,
-        )
-
-    op = pallas.jax_op(f"pallas::wan_qk_norm_rope_bhsd{suffix}", wan_qk_norm_rope_bhsd)
-
-    def fake(qkv, wq, wk, cos, sin, eps, head_dim):
-        batch, seq, three_dim = qkv.shape
-        num_heads = (three_dim // 3) // head_dim
-        shape = (batch, num_heads, seq, head_dim)
-        return qkv.new_empty(shape), qkv.new_empty(shape)
-
-    op.register_fake(fake)
-    return op
-
-
-@functools.cache
-def _qkv_norm_rope_bhsd_op(
-    block_rows: int = DEFAULT_QKV_BLOCK_ROWS, *, prescaled: bool = False
-):
-    """Builds the torch custom op emitting ``(q, k, v)`` in ``(B, H, S, D)``."""
-    suffix = "" if block_rows == DEFAULT_QKV_BLOCK_ROWS else f"_br{block_rows}"
-    if prescaled:
-
-        def wan_qkv_norm_rope_bhsd_prescaled(
-            qkv: jax.Array,
-            wq: jax.Array,
-            wk: jax.Array,
-            cos: jax.Array,
-            sin: jax.Array,
-            eps: float,
-            head_dim: int,
-            q_scale: float,
-        ) -> tuple[jax.Array, jax.Array, jax.Array]:
-            return qkv_norm_rope_bhsd(
-                qkv,
-                wq,
-                wk,
-                cos,
-                sin,
-                eps=eps,
-                head_dim=head_dim,
-                block_rows=block_rows,
-                q_scale=q_scale,
-                k_scale=1.0,
-            )
-
-        op = pallas.jax_op(
-            f"pallas::wan_qkv_norm_rope_bhsd{suffix}_prescaled",
-            wan_qkv_norm_rope_bhsd_prescaled,
-        )
-
-        def fake_prescaled(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
-            batch, seq, three_dim = qkv.shape
-            num_heads = (three_dim // 3) // head_dim
-            shape = (batch, num_heads, seq, head_dim)
-            return qkv.new_empty(shape), qkv.new_empty(shape), qkv.new_empty(shape)
-
-        op.register_fake(fake_prescaled)
-        return op
-
-    def wan_qkv_norm_rope_bhsd(
-        qkv: jax.Array,
-        wq: jax.Array,
-        wk: jax.Array,
-        cos: jax.Array,
-        sin: jax.Array,
-        eps: float,
-        head_dim: int,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return qkv_norm_rope_bhsd(
-            qkv,
-            wq,
-            wk,
-            cos,
-            sin,
-            eps=eps,
-            head_dim=head_dim,
-            block_rows=block_rows,
-        )
-
-    op = pallas.jax_op(
-        f"pallas::wan_qkv_norm_rope_bhsd{suffix}", wan_qkv_norm_rope_bhsd
-    )
-
-    def fake(qkv, wq, wk, cos, sin, eps, head_dim):
-        batch, seq, three_dim = qkv.shape
-        num_heads = (three_dim // 3) // head_dim
-        shape = (batch, num_heads, seq, head_dim)
-        return qkv.new_empty(shape), qkv.new_empty(shape), qkv.new_empty(shape)
 
     op.register_fake(fake)
     return op
@@ -589,19 +376,6 @@ def _get_valid_local_len_tensor(
     return t
 
 
-@functools.cache
-def _provider_accepts_precomputed_stats(fn: Any) -> bool:
-    import inspect
-
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    if "precomputed_stats" in sig.parameters:
-        return True
-    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-
-
 def qk_norm_rope_op_for(_attn):
     """Return the default BSHD ``wan_qk_norm_rope`` custom op."""
     return _qk_norm_rope_op()
@@ -658,257 +432,6 @@ def _table_3d(t: torch.Tensor, seq: int, head_dim: int) -> torch.Tensor:
     return _repeat_pairs(t.reshape(t.shape[0], seq, -1))
 
 
-def _has_plain_ring_metadata(attn_layer: Any, attn_metadata: Any) -> bool:
-    with_kv = getattr(attn_layer, "_with_kv_cache_dtype", None)
-    if attn_metadata is None:
-        eff_meta = with_kv(None) if callable(with_kv) else None
-        eff_extra = getattr(eff_meta, "extra", None) or {}
-        return eff_extra.get("kv_cache_dtype") in (None, "float")
-    if (
-        getattr(attn_metadata, "attn_mask", None) is not None
-        or getattr(attn_metadata, "joint_attn_mask", None) is not None
-        or getattr(attn_metadata, "joint_query", None) is not None
-        or getattr(attn_metadata, "joint_key", None) is not None
-        or getattr(attn_metadata, "joint_value", None) is not None
-        or getattr(attn_metadata, "full_attn_spans", None) is not None
-        or getattr(attn_metadata, "query_ranges", None) is not None
-        or getattr(attn_metadata, "video_layout", None) is not None
-        or getattr(attn_metadata, "packed_padding", None) is not None
-    ):
-        return False
-    extra = getattr(attn_metadata, "extra", None) or {}
-    if (
-        extra.get("gate_compress") is not None
-        or extra.get("minimax_h3_reference_kv_post_parallel") is not None
-    ):
-        return False
-    eff_meta = with_kv(attn_metadata) if callable(with_kv) else attn_metadata
-    eff_extra = getattr(eff_meta, "extra", None) or {}
-    return eff_extra.get("kv_cache_dtype") in (None, "float")
-
-
-def _can_use_ring_bhsd(
-    attn: Any,
-    query_bhsd: torch.Tensor,
-    key_bhsd: torch.Tensor,
-    attn_metadata: Any,
-) -> bool:
-    """Whether ``query_bhsd`` / ``key_bhsd`` can bypass BSHD transposes on ring SP."""
-    from vllm_omni.diffusion.forward_context import get_ulysses_mode
-
-    from vllm_omni_torchtpu.attention import uses_tpu_flash_diffusion_backend
-
-    attn_layer = getattr(attn, "attn", None)
-    if attn_layer is None or not getattr(attn_layer, "use_ring", False):
-        return False
-    ring_runner = getattr(attn_layer, "ring_runner", None)
-    sp_group = getattr(ring_runner, "_sp_group", None)
-    if ring_runner is None or sp_group is None:
-        return False
-    if getattr(attn_layer, "causal", False) or getattr(
-        attn_layer, "_explicit_cross_contract", False
-    ):
-        return False
-    is_paged = getattr(attn_layer, "is_paged_kv_active", None)
-    if callable(is_paged) and is_paged():
-        return False
-    uses_hsdp = getattr(attn_layer, "_uses_hsdp_compile_boundary", None)
-    if torch.compiler.is_compiling() and callable(uses_hsdp) and uses_hsdp():
-        return False
-    if not uses_tpu_flash_diffusion_backend(
-        getattr(ring_runner, "attn_backend_pref", None)
-    ):
-        return False
-    if (
-        query_bhsd.dtype != torch.bfloat16
-        or key_bhsd.dtype != torch.bfloat16
-        or query_bhsd.shape[-1] % 8 != 0
-        or not _has_plain_ring_metadata(attn_layer, attn_metadata)
-    ):
-        return False
-
-    get_strat = getattr(attn_layer, "_get_active_parallel_strategy", None)
-    if callable(get_strat):
-        strategy = get_strat()
-        if strategy is getattr(attn_layer, "_no_parallel_strategy", None):
-            return False
-        strat_name = getattr(strategy, "name", "")
-        if strat_name == "ulysses":
-            if (
-                get_ulysses_mode(default="strict") != "strict"
-                or getattr(strategy, "_scatter_idx", 2) != 2
-                or getattr(strategy, "_gather_idx", 1) != 1
-                or getattr(strategy, "_use_sync", False)
-                or getattr(strategy, "_ulysses_a2a_permute", False)
-            ):
-                return False
-        elif strat_name != "ring":
-            return False
-
-    ring_size = int(sp_group.ring_world_size)
-    uly_size = int(sp_group.ulysses_world_size)
-    return (
-        ring_size >= 1
-        and uly_size >= 1
-        and query_bhsd.shape[1] % uly_size == 0
-        and key_bhsd.shape[1] % uly_size == 0
-    )
-
-
-def _ring_padded_kv_seq_len(q_seq: int, kv_seq: int, *, ring_size: int) -> int | None:
-    if q_seq != kv_seq or ring_size <= 0:
-        return None
-    try:
-        from vllm_omni.diffusion.forward_context import (
-            get_forward_context,
-            is_forward_context_available,
-        )
-    except ImportError:
-        return None
-    if not is_forward_context_available():
-        return None
-    ctx = get_forward_context()
-    orig_seq = getattr(ctx, "sp_original_seq_len", None)
-    pad_size = getattr(ctx, "sp_padding_size", 0) or 0
-    if (
-        bool(getattr(ctx, "sp_ring_shard_padded", False))
-        and pad_size > 0
-        and orig_seq is not None
-        and orig_seq % ring_size == 0
-    ):
-        shard_real = int(orig_seq) // ring_size
-        if 0 < shard_real < kv_seq:
-            return shard_real
-    return None
-
-
-def _ulysses_ring_flash_attention_bhsd(
-    query_bhsd: torch.Tensor,
-    key_bhsd: torch.Tensor,
-    qkv: torch.Tensor,
-    attn: Any,
-    *,
-    prescale: bool,
-) -> torch.Tensor:
-    """Run strict Ulysses + TPU Pallas ring attention directly in ``(B, H, S, D)``."""
-    from vllm_omni_torchtpu.attention import (
-        check_ring_rank_layout,
-        tpu_ring_flash_attention_bhsd,
-    )
-    from vllm_omni_torchtpu.patches.ulysses import _eager_all_to_all_single
-
-    attn_layer = attn.attn
-    ring_runner = attn_layer.ring_runner
-    sp_group = ring_runner._sp_group
-    ring_size = int(sp_group.ring_world_size)
-    uly_size = int(sp_group.ulysses_world_size)
-    check_ring_rank_layout(sp_group, ring_size, uly_size)
-
-    batch, num_heads, seq_local, head_dim = query_bhsd.shape
-    width = num_heads * head_dim
-    heads_local = num_heads // uly_size
-    seq_uly = uly_size * seq_local
-
-    if uly_size > 1:
-        uly_pg = sp_group.ulysses_group
-
-        def _fwd_qk(x_bhsd: torch.Tensor) -> torch.Tensor:
-            if batch == 1:
-                send_buf = x_bhsd.contiguous().reshape(
-                    uly_size, heads_local, seq_local, head_dim
-                )
-                recv_buf = _eager_all_to_all_single(send_buf, uly_pg)
-                return (
-                    recv_buf.transpose(0, 1)
-                    .contiguous()
-                    .reshape(1, heads_local, seq_uly, head_dim)
-                )
-            send_buf = (
-                x_bhsd.reshape(batch, uly_size, heads_local, seq_local, head_dim)
-                .permute(1, 0, 2, 3, 4)
-                .contiguous()
-            )
-            recv_buf = _eager_all_to_all_single(send_buf, uly_pg)
-            return (
-                recv_buf.permute(1, 2, 0, 3, 4)
-                .contiguous()
-                .reshape(batch, heads_local, seq_uly, head_dim)
-            )
-
-        q_uly = _fwd_qk(query_bhsd)
-        k_uly = _fwd_qk(key_bhsd)
-        v_send = (
-            qkv[..., 2 * width :]
-            .reshape(batch, seq_local, uly_size, heads_local, head_dim)
-            .permute(2, 0, 3, 1, 4)
-            .contiguous()
-        )
-        if batch == 1:
-            v_recv = _eager_all_to_all_single(
-                v_send.reshape(uly_size, heads_local, seq_local, head_dim), uly_pg
-            )
-            v_uly = (
-                v_recv.transpose(0, 1)
-                .contiguous()
-                .reshape(1, heads_local, seq_uly, head_dim)
-            )
-        else:
-            v_recv = _eager_all_to_all_single(v_send, uly_pg)
-            v_uly = (
-                v_recv.permute(1, 2, 0, 3, 4)
-                .contiguous()
-                .reshape(batch, heads_local, seq_uly, head_dim)
-            )
-    else:
-        q_uly = query_bhsd.contiguous()
-        k_uly = key_bhsd.contiguous()
-        v_uly = (
-            qkv[..., 2 * width :]
-            .reshape(batch, seq_local, num_heads, head_dim)
-            .transpose(1, 2)
-            .contiguous()
-        )
-
-    kv_seq_len = _ring_padded_kv_seq_len(
-        q_uly.shape[2], k_uly.shape[2], ring_size=ring_size
-    )
-    out_uly = tpu_ring_flash_attention_bhsd(
-        q_uly,
-        k_uly,
-        v_uly,
-        getattr(attn_layer, "softmax_scale", None),
-        ring_size=ring_size,
-        uly_size=uly_size,
-        qk_prescaled=prescale,
-        kv_seq_len=kv_seq_len,
-    )
-
-    if uly_size > 1:
-        uly_pg = sp_group.ulysses_group
-        if batch == 1:
-            out_send = (
-                out_uly.reshape(heads_local, uly_size, seq_local, head_dim)
-                .transpose(0, 1)
-                .contiguous()
-            )
-            out_recv = _eager_all_to_all_single(out_send, uly_pg)
-            return (
-                out_recv.permute(2, 0, 1, 3).contiguous().reshape(1, seq_local, width)
-            )
-        out_send = (
-            out_uly.reshape(batch, heads_local, uly_size, seq_local, head_dim)
-            .permute(2, 0, 1, 3, 4)
-            .contiguous()
-        )
-        out_recv = _eager_all_to_all_single(out_send, uly_pg)
-        return (
-            out_recv.permute(1, 3, 0, 2, 4)
-            .contiguous()
-            .reshape(batch, seq_local, width)
-        )
-    return out_uly.transpose(1, 2).contiguous().reshape(batch, seq_local, width)
-
-
 def wan_self_attention_fused(
     attn, hidden_states: torch.Tensor, rotary_emb: tuple, attn_metadata=None
 ) -> torch.Tensor:
@@ -923,15 +446,6 @@ def wan_self_attention_fused(
     cos_3d = _table_3d(cos, seq, attn.head_dim)
     sin_3d = _table_3d(sin, seq, attn.head_dim)
     heads = (attn.num_heads, attn.head_dim)
-    emit_bhsd = _wan_qknorm_bhsd_enabled()
-    prescale = (
-        _wan_prescale_qk_enabled()
-        and not getattr(getattr(attn, "attn", None), "causal", False)
-        and getattr(attn_metadata, "attn_mask", None) is None
-    )
-    q_scale = _resolve_softmax_scale(attn) * LOG2_E if prescale else 1.0
-    _set_qk_prescaled_flag(attn, prescale)
-
     from vllm_omni_torchtpu import attention as attn_mod
     from vllm_omni_torchtpu.patches import ulysses as ulysses_patches
 
@@ -954,19 +468,23 @@ def wan_self_attention_fused(
     value_bhsd: torch.Tensor | None = None
     qkv_stats: torch.Tensor | None = None
     use_qkv_stats = (
-        emit_bhsd
+        _wan_qknorm_bhsd_enabled()
         and _wan_qkv_bhsd_enabled()
         and _wan_qkv_precompute_stats_enabled()
         and active_ring_uly_provider is not None
-        and _provider_accepts_precomputed_stats(
-            getattr(active_ring_uly_provider, "ring_ulysses_flash_attention", None)
-        )
     )
+    prescale = (
+        use_qkv_stats
+        and _wan_prescale_qk_enabled()
+        and not getattr(getattr(attn, "attn", None), "causal", False)
+        and getattr(attn_metadata, "attn_mask", None) is None
+    )
+    q_scale = _resolve_softmax_scale(attn) * LOG2_E if prescale else 1.0
+    _set_qk_prescaled_flag(attn, prescale)
+
     if use_qkv_stats:
         valid_len_t = _get_valid_local_len_tensor(attn, seq, qkv.device)
-        stats_op = _qkv_norm_rope_bhsd_stats_op(
-            _wan_qkv_stats_block_rows(), prescaled=prescale
-        )
+        stats_op = _qkv_norm_rope_bhsd_stats_op(prescaled=prescale)
         if prescale:
             query, key, value_bhsd, qkv_stats = stats_op(
                 qkv,
@@ -987,79 +505,21 @@ def wan_self_attention_fused(
                 cos_3d,
                 sin_3d,
                 valid_len_t,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-            )
-    elif emit_bhsd and _wan_qkv_bhsd_enabled():
-        qkv_op = _qkv_norm_rope_bhsd_op(_wan_qkv_block_rows(), prescaled=prescale)
-        if prescale:
-            query, key, value_bhsd = qkv_op(
-                qkv,
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_3d,
-                sin_3d,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-                q_scale,
-            )
-        else:
-            query, key, value_bhsd = qkv_op(
-                qkv,
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_3d,
-                sin_3d,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-            )
-    elif emit_bhsd:
-        bhsd_op = _qk_norm_rope_bhsd_op(_wan_qknorm_block_rows(), prescaled=prescale)
-        if prescale:
-            query, key = bhsd_op(
-                qkv,
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_3d,
-                sin_3d,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-                q_scale,
-            )
-        else:
-            query, key = bhsd_op(
-                qkv,
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_3d,
-                sin_3d,
                 attn.norm_q.variance_epsilon,
                 attn.head_dim,
             )
     else:
         cos_2d = cos_3d.expand(batch, seq, attn.head_dim).reshape(batch * seq, -1)
         sin_2d = sin_3d.expand(batch, seq, attn.head_dim).reshape(batch * seq, -1)
-        if prescale:
-            query, key = _qk_norm_rope_prescaled_op()(
-                qkv.reshape(batch * seq, width),
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_2d,
-                sin_2d,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-                q_scale,
-            )
-        else:
-            query, key = _qk_norm_rope_op()(
-                qkv.reshape(batch * seq, width),
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_2d,
-                sin_2d,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-            )
+        query, key = _qk_norm_rope_op()(
+            qkv.reshape(batch * seq, width),
+            attn.norm_q.weight,
+            attn.norm_k.weight,
+            cos_2d,
+            sin_2d,
+            attn.norm_q.variance_epsilon,
+            attn.head_dim,
+        )
         query = query.reshape(batch, seq, *heads)
         key = key.reshape(batch, seq, *heads)
 
@@ -1091,23 +551,7 @@ def wan_self_attention_fused(
         )
         return attn.dropout(attn.to_out(out.type_as(query)))
 
-    if emit_bhsd and _can_use_ring_bhsd(attn, query, key, attn_metadata):
-        out = _ulysses_ring_flash_attention_bhsd(
-            query,
-            key,
-            qkv,
-            attn,
-            prescale=prescale,
-        )
-        return attn.dropout(attn.to_out(out.type_as(query)))
-
-    if emit_bhsd:
-        query = query.transpose(1, 2)
-        key = key.transpose(1, 2)
-    if value_bhsd is not None:
-        value = value_bhsd.transpose(1, 2)
-    else:
-        value = qkv[..., 2 * attn.num_heads * attn.head_dim :].unflatten(2, heads)
+    value = qkv[..., 2 * attn.num_heads * attn.head_dim :].unflatten(2, heads)
     out = attn.attn(query, key, value, attn_metadata)
     out = out.flatten(2, 3).type_as(query)
     return attn.dropout(attn.to_out(out))
