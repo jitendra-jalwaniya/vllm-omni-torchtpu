@@ -88,7 +88,6 @@ def _run_qkv_rope_d2d_pallas_v6(
     wk_p_arr: jax.Array,
     cos_pad: jax.Array,
     sin_pad: jax.Array,
-    pair_swap: jax.Array,
     *,
     batch: int,
     seq_local: int,
@@ -107,7 +106,6 @@ def _run_qkv_rope_d2d_pallas_v6(
     interpret: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """JIT-compiled balanced cross-stage N-outer Pallas QKV+RoPE+D2D launcher."""
-    del pair_swap  # v6 always uses gather-based RoPE.
     heads = d_model // head_dim
     h_part = heads // 2
     n_part = h_part * head_dim
