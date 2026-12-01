@@ -413,8 +413,13 @@ def wan_ffn_up_v2(
     if not interpret:
         x = with_layout_constraint(x, Layout((0, 1, 2)))
 
-    chunk_packed = w_up.ndim == 3
     n_chunks = ffn_dim // cfg.bn_up
+    expected_shape = (n_chunks, dim, cfg.bn_up)
+    if w_up.shape != expected_shape:
+        raise ValueError(
+            f"wan_ffn_up_v2 expected 3D chunk-packed weight shape "
+            f"{expected_shape}, got {w_up.shape}."
+        )
     n_m = seq_len // cfg.bm_up
     b_up_8 = jnp.broadcast_to(
         b_up.reshape(1, ffn_dim).astype(F32), (NUM_SUBLANES, ffn_dim)
@@ -428,18 +433,11 @@ def wan_ffn_up_v2(
             return ci
         return jnp.where((mi & 1) == 0, ci, (n_chunks - 1) - ci)
 
-    if chunk_packed:
-        w_spec = pl.BlockSpec(
-            (None, dim, cfg.bn_up),
-            lambda mi, ci: (_ci_map(mi, ci), 0, 0),
-            pipeline_mode=w_mode,
-        )
-    else:
-        w_spec = pl.BlockSpec(
-            (dim, cfg.bn_up),
-            lambda mi, ci: (0, _ci_map(mi, ci)),
-            pipeline_mode=w_mode,
-        )
+    w_spec = pl.BlockSpec(
+        (None, dim, cfg.bn_up),
+        lambda mi, ci: (_ci_map(mi, ci), 0, 0),
+        pipeline_mode=w_mode,
+    )
     cparams = _cparams(cfg, interpret, dimension_semantics=("arbitrary", "arbitrary"))
 
     def _run_fused(x_2d: jax.Array, sc_2d: jax.Array, sh_2d: jax.Array) -> jax.Array:
@@ -600,7 +598,6 @@ def wan_ffn_nouter_v2(
 @functools.cache
 def wan_ffn_nouter_v2_op(
     cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
-    chunk_packed: bool = True,
 ) -> Any:
     """Builds the torch custom op wrapping ``wan_ffn_nouter_v2``."""
     from torch.tpu import pallas
@@ -620,9 +617,8 @@ def wan_ffn_nouter_v2_op(
             x, scale, shift, gate, w_up, b_up, w_dn, b_dn, eps=eps, cfg=cfg
         )
 
-    tag = "ck" if chunk_packed else "kn"
     name = (
-        f"pallas::wan_ffn_v2_{tag}_u{cfg.bm_up}x{cfg.bn_up}x{cfg.bk_up}b{cfg.w_buf_up}"
+        f"pallas::wan_ffn_v2_u{cfg.bm_up}x{cfg.bn_up}x{cfg.bk_up}b{cfg.w_buf_up}"
         f"_d{cfg.bm_dn}x{cfg.bn_dn}x{cfg.bk_dn}"
         f"_s{cfg.sub_m_dn}x{cfg.sub_n_dn}"
         f"_lp{int(cfg.lp_scheduler)}_{cfg.gelu_impl}"

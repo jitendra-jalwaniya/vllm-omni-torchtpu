@@ -151,7 +151,7 @@ def _install_ffn(
         w_dn = wan_kn_tile_pack.packed_weight_subchunks(
             dn, cfg.bn_dn, cfg.sub_n_dn, replace=replace_weights
         )
-        op = wan_ffn_nouter_v2_op(cfg, chunk_packed=True)
+        op = wan_ffn_nouter_v2_op(cfg)
         return op(x, scale, shift, gate, w_up, up.bias, w_dn, dn.bias, eps)
 
     def _norm3_forward(
