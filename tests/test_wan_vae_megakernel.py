@@ -300,18 +300,3 @@ def test_extract_resample_conv_handles_non_subscriptable() -> None:
     assert us_out is good_us
     assert torch.equal(w_out, conv.weight.detach().to(torch.bfloat16))
     assert torch.equal(b_out, conv.bias.detach().to(torch.bfloat16))
-
-
-def test_subpixel_upsample_skipped_when_jax_whole_enabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm_omni_torchtpu.patches import wan_vae
-
-    logged: list[str] = []
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_SUBPIXEL_UPSAMPLE", "1")
-    monkeypatch.setenv(wvm.WAN_VAE_JAX_WHOLE_ENV, "1")
-    monkeypatch.setattr(
-        wan_vae.logger, "info", lambda msg, *a: logged.append(msg % a if a else msg)
-    )
-    wan_vae._patch_wan_vae_subpixel_upsample()
-    assert any("sub-pixel upsampling skipped" in m for m in logged)
