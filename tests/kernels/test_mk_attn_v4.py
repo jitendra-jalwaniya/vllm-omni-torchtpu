@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""8-device CPU Mosaic TPU tests for Track A3 (`attn_v4`) & Track C+D hooks."""
+"""8-device CPU Mosaic TPU tests for `attn_v4` and its dispatch hooks."""
 
 from __future__ import annotations
 
@@ -32,16 +32,12 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     ring_fixed_m_operands_from_stats,
     ring_flash_attention_uly_split_bhsd,
 )
-from vllm_omni_torchtpu.kernels.megakernels.attn_v3 import (
-    ring_flash_attention_uly_split_v3,
-)
 from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
     ATTN_V4_BLOCK_KV_ENV,
     _maybe_override_block_kv,
     _plan_inline_tail,
     _V4KernelConfig,
     attn_v4_enabled,
-    compute_per_tile_mk_uly_split,
     ring_flash_attention_uly_split_v4,
 )
 from vllm_omni_torchtpu.ring_ulysses_bhsd import (
@@ -227,80 +223,13 @@ def test_block_kv_override(monkeypatch):
     )
 
 
-def test_per_tile_mk_partial_spike_isolation():
-    q, k, v = _make_qkv(heads=2, outlier_heads=(1,), partial_tile_only=True, seed=3)
-
-    def _compute(qi, ki, vi):
-        # qi has (1, 1, 1, H, S, D); pass (1, H, S, D)
-        mk_tiles, all_fixed = compute_per_tile_mk_uly_split(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            bq=512,
-            uly_size=ULY,
-            score_scale=1.0 / math.sqrt(D) * math.log2(math.e),
-            ring_axis="ring",
-            kv_seq_len=KV_SEQ_LEN,
-        )
-        # Also test q_sq_max_tiles precomputed override matches identically.
-        q32 = qi[0, 0].astype(jnp.float32)
-        pos = (
-            jnp.arange(ULY, dtype=jnp.int32)[:, None] * S_LOCAL
-            + jnp.arange(S_LOCAL, dtype=jnp.int32)[None, :]
-        )
-        vmask = jnp.broadcast_to(
-            (pos < KV_SEQ_LEN)[:, None, :], (ULY, 1, S_LOCAL)
-        ).reshape(1, 2, S_LOCAL)
-        q_sq = jnp.where(vmask, (q32**2).sum(axis=-1), 0.0)
-        q_sq_tiles = q_sq.reshape(1, 2, S_LOCAL // 512, 512).max(axis=-1)
-        mk_pre, all_pre = compute_per_tile_mk_uly_split(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            bq=512,
-            uly_size=ULY,
-            score_scale=1.0 / math.sqrt(D) * math.log2(math.e),
-            ring_axis="ring",
-            kv_seq_len=KV_SEQ_LEN,
-            q_sq_max_tiles=q_sq_tiles,
-        )
-        return jnp.concatenate(
-            [
-                mk_tiles[None, None, None],
-                mk_pre[None, None, None],
-                jnp.broadcast_to(
-                    all_fixed.astype(jnp.float32), (1, 1, 1, 1, 2, S_LOCAL // 512)
-                ),
-                jnp.broadcast_to(
-                    all_pre.astype(jnp.float32), (1, 1, 1, 1, 2, S_LOCAL // 512)
-                ),
-            ],
-            axis=3,
-        )
-
-    out = _run_3d(_compute, q, k, v)
-    mk_tiles = np.asarray(out[0, 0, 0, 0:2])
-    mk_pre = np.asarray(out[0, 0, 0, 2:4])
-    np.testing.assert_allclose(mk_tiles, mk_pre, atol=0.0, rtol=0.0)
-    assert out[0, 0, 0, 4, 0, 0] == 0.0  # global all_fixed must be False
-    # Head 0: all 5 Q-tiles fixed; Head 1: tile 0 online, tiles 1..4 fixed.
-    assert np.all(mk_tiles[1, 0, :] == 1.0)
-    assert mk_tiles[1, 1, 0] == 0.0
-    assert np.all(mk_tiles[1, 1, 1:] == 1.0)
-
-
 @pytest.mark.parametrize(
     "cfg_kwargs",
     [
-        {"sub_q": 0, "fixed_bkv_compute": 512, "roll_inner": True},
-        {"sub_q": 256, "fixed_bkv_compute": 256, "roll_inner": True},
-        {
-            "sub_q": 256,
-            "fixed_bkv_compute": 512,
-            "bkv_compute_in": 256,
-            "roll_inner": False,
-        },
-        {"sub_q": 0, "fixed_bkv_compute": 512, "split_uk": False, "inline_tail": False},
+        {"sub_q": 0, "roll_inner": True},
+        {"sub_q": 256, "roll_inner": True},
+        {"sub_q": 256, "roll_inner": False},
+        {"sub_q": 0, "inline_tail": False},
     ],
 )
 def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
@@ -308,17 +237,10 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
     ref = _baseline_3d(q, k, v)
     cfg = _V4KernelConfig(
         inline_tail=cfg_kwargs.get("inline_tail", True),
-        split_uk=cfg_kwargs.get("split_uk", True),
-        hoist_q=True,
         roll_inner=cfg_kwargs.get("roll_inner", True),
-        fixed_bkv_compute=cfg_kwargs["fixed_bkv_compute"],
-        online_bkv_compute=256,
         sub_q=cfg_kwargs["sub_q"],
-        bkv_compute_in=cfg_kwargs.get("bkv_compute_in", 0),
-        remote_chunks=1,
         fast_barrier=True,
         db_q_out=True,
-        rev_d2d_safe_barrier=True,
     )
     ip = pltpu.InterpretParams(detect_races=False)
 
@@ -343,13 +265,12 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
     assert float(diff.max()) < 1e-2
 
 
-def test_v4_branch0_race_free_and_per_tile_mk_vs_f64():
-    # Checks hybrid persistent kernel with Mosaic race detection + float64 oracle.
+def test_v4_branch0_race_free_vs_f64():
+    # Gate-failing head -> branch_0 fallback, with race detection + float64 oracle.
     q, k, v = _make_qkv(heads=2, outlier_heads=(1,), partial_tile_only=True, seed=19)
     ref = _baseline_3d(q, k, v)
     ip = pltpu.InterpretParams(detect_races=True)
 
-    # First check per-head hybrid path (no per_tile_mk) with race detector ON.
     def _cand_head(qi, ki, vi):
         return ring_flash_attention_uly_split_v4(
             qi[0, 0],
@@ -361,7 +282,6 @@ def test_v4_branch0_race_free_and_per_tile_mk_vs_f64():
             kv_seq_len=KV_SEQ_LEN,
             zero_q_pad=True,
             block_q_override=512,
-            persistent_branch0=True,
             interpret=ip,
         )[None, None]
 
@@ -369,34 +289,6 @@ def test_v4_branch0_race_free_and_per_tile_mk_vs_f64():
     diff_h = np.abs(np.asarray(ref, np.float32) - np.asarray(cand_head, np.float32))
     assert float(diff_h.max()) < 2e-2
 
-    # Next check per-(h, qi) per_tile_mk hybrid dispatch vs float64 exact oracle.
-    def _cand_tile(qi, ki, vi):
-        mk_tiles, _ = compute_per_tile_mk_uly_split(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            bq=512,
-            uly_size=ULY,
-            score_scale=1.0 / math.sqrt(D) * math.log2(math.e),
-            ring_axis="ring",
-            kv_seq_len=KV_SEQ_LEN,
-        )
-        return ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            per_tile_mk=mk_tiles,
-            persistent_branch0=True,
-            interpret=pltpu.InterpretParams(detect_races=False),
-        )[None, None]
-
-    cand_tile = _run_3d(_cand_tile, q, k, v)
     f64 = _f64_reference(
         np.asarray(q),
         np.asarray(k),
@@ -405,78 +297,13 @@ def test_v4_branch0_race_free_and_per_tile_mk_vs_f64():
         kv_seq_len=KV_SEQ_LEN,
         scale=1.0 / math.sqrt(D),
     )
-    diff_f64 = np.abs(f64 - np.asarray(cand_tile, np.float32))
+    diff_f64 = np.abs(f64 - np.asarray(cand_head, np.float32))
     assert float(diff_f64.mean()) < 5e-4
     assert float(diff_f64.max()) < 2e-2
 
 
-def test_v4_rev_d2d_two_consecutive_calls_race_free():
-    # Verifies standalone REV_D2D=1 (+ 2-phase uly barrier) and REV_D2D_T=1
-    # over two consecutive kernel calls with race detector ON.
-    q, k, v = _make_qkv(heads=2, seed=29)
-    ip = pltpu.InterpretParams(detect_races=True)
-
-    def _ref_a2a(qi, ki, vi):
-        out_ring = ring_flash_attention_uly_split_bhsd(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            use_megakernel=False,
-            interpret=True,
-        )[0]
-        out_u = lax.all_to_all(
-            out_ring.reshape(ULY, 1, D, S_LOCAL),
-            "uly",
-            split_axis=0,
-            concat_axis=0,
-            tiled=True,
-        )
-        return out_u.reshape(1, 1, 1, 2, D, S_LOCAL)
-
-    def _two_calls(qi, ki, vi):
-        out1 = ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            rev_d2d=True,
-            interpret=ip,
-        )
-        out2 = ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            rev_d2d=True,
-            interpret=ip,
-        )
-        return (out1 + out2)[None, None] * 0.5
-
-    ref = _run_3d(_ref_a2a, q, k, v)
-    cand = _run_3d(_two_calls, q, k, v)
-    diff = np.abs(np.asarray(ref, np.float32) - np.asarray(cand, np.float32))
-    assert float(diff.mean()) < 2e-4
-    assert float(diff.max()) < 1e-2
-
-
 def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
-    # Track C+D interop: precomputed_stats_already_uly_exchanged + dispatch.
+    # precomputed_stats_already_uly_exchanged + dispatch.
     q, k, v = _make_qkv(heads=2, seed=41)
     qkv_sc = q * (1.0 / math.sqrt(D) * math.log2(math.e))
 
@@ -534,10 +361,9 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     assert float(jnp.max(jnp.abs(res[..., 0:2, :]))) == 0.0
     assert bool(jnp.all(res[..., 2:3, :] == 1.0))
 
-    # Verify default-OFF and Track D hook in ring_ulysses_bhsd + ring_attention.
+    # Verify default-OFF and the dispatch hooks in ring_ulysses_bhsd + ring_attention.
     assert attn_v4_enabled() is False
     monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4", "1")
-    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_REV_D2D", "1")
     assert attn_v4_enabled() is True
 
     # Ensure op_name includes _v4 and _qx so jax_op cache keys never collide.
@@ -560,8 +386,8 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     assert "_v4" in str(getattr(op_v4_qx, "name", op_v4_qx)) or callable(op_v4_qx)
 
     # Verify dispatch through ring_flash_attention_uly_split_bhsd when ATTN_V4=1
-    # forces rev_d2d=False (keeping (B, U*H_u, D, S_local) for Track D) and
-    # consumes precomputed_stats_already_uly_exchanged=True cleanly.
+    # keeps (B, U*H_u, D, S_local) for the o-proj kernel and consumes
+    # precomputed_stats_already_uly_exchanged=True cleanly.
     ip_fast = pltpu.InterpretParams(detect_races=False)
     ref = _baseline_3d(qkv_sc, k, v, qk_prescaled=True)
     dispatched = _run_3d(
@@ -591,34 +417,6 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     assert dispatched.shape == ref.shape
     diff_d = np.abs(np.asarray(ref, np.float32) - np.asarray(dispatched, np.float32))
     assert float(diff_d.mean()) < 1e-4
-
-    # Also verify ring_flash_attention_uly_split_v3 accepts the Track C+D kwargs.
-    v3_sig_ok = _run_3d(
-        lambda qi, ki, vi, sti: ring_flash_attention_uly_split_v3(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            qk_prescaled=True,
-            zero_q_pad=True,
-            block_q_override=2560,
-            precomputed_stats=lax.all_to_all(
-                sti[0, 0, 0], "uly", split_axis=0, concat_axis=0, tiled=False
-            )[None],
-            precomputed_stats_already_uly_exchanged=True,
-            fuse_final_norm=True,
-            persistent=False,
-            interpret=True,
-        )[None, None],
-        qkv_sc,
-        k,
-        v,
-        stats,
-    )
-    assert v3_sig_ok.shape == ref.shape
 
     # Validate qkv_already_uly_exchanged=True without native split raises.
     with pytest.raises(ValueError, match="use_native_split=True"):

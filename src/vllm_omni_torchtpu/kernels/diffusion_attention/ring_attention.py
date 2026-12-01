@@ -856,37 +856,7 @@ def ring_flash_attention_uly_split_bhsd(
                     precomputed_stats_already_uly_exchanged
                 ),
                 fuse_final_norm=fuse_final_norm,
-                rev_d2d=False,
                 interpret=interpret,
-            )
-
-        from vllm_omni_torchtpu.kernels.megakernels import attn_v3 as _attn_v3
-
-        if _attn_v3.attn_v3_enabled():
-            return _attn_v3.ring_flash_attention_uly_split_v3(
-                q,
-                k,
-                v,
-                uly_size=uly_size,
-                ring_axis=ring_axis,
-                uly_axis=uly_axis,
-                scale=scale,
-                kv_seq_len=kv_seq_len,
-                qk_prescaled=qk_prescaled,
-                disable_bounds_checks=disable_bounds_checks,
-                skip_device_barrier=skip_device_barrier,
-                zero_q_pad=zero_q_pad,
-                block_q_override=block_q_override,
-                gate=gate,
-                v_max_bound=v_max_bound,
-                v_ok=v_ok,
-                precomputed_stats=precomputed_stats,
-                precomputed_stats_already_uly_exchanged=(
-                    precomputed_stats_already_uly_exchanged
-                ),
-                fuse_final_norm=fuse_final_norm,
-                rev_d2d=False,
-                interpret=bool(interpret),
             )
 
     use_prescale = (

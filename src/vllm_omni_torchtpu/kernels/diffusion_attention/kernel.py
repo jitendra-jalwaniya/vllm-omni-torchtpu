@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ruff: noqa: E741
-"""Custom Pallas flash attention kernel for TPU with switchable G5 variants.
+"""Custom Pallas flash attention kernel for TPU with switchable variants.
 
 Baseline behavior (all ``VLLM_OMNI_TPU_ATTN_*`` switches unset) matches
 ``vllm_torchtpu.kernels.diffusion_attention.kernel`` exactly.
 
-Opt-in G5 environment switches (all off by default):
+Opt-in environment switches (all off by default):
 - ``VLLM_OMNI_TPU_ATTN_UNIFORM_FIXED_M=1``: compile a branch-free fixed-m
   kernel (including the ragged last KV block) dispatched via ``jax.lax.cond``
   with a clean single-body online fallback.
