@@ -46,8 +46,6 @@ LOG2_E = 1.4426950408889634
 DEFAULT_VMEM_LIMIT_BYTES = 56 * 1024 * 1024
 DEFAULT_BLOCK_ROWS = 256
 DEFAULT_M_SUB = 256
-DEFAULT_K_CHUNK = 1280
-DEFAULT_N_SUB = 256
 
 
 def _vpu_row_sum(x_f32: jax.Array, rows: int, head_dim: int) -> jax.Array:
@@ -89,16 +87,12 @@ def qkv_rope_d2d_jax(
     prescale: bool = True,
     block_rows: int = DEFAULT_BLOCK_ROWS,
     m_sub: int = DEFAULT_M_SUB,
-    k_chunk: int = DEFAULT_K_CHUNK,
-    n_sub: int = DEFAULT_N_SUB,
-    weight_layout: str = "auto",
     weights_kn: bool | None = None,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
     collective_id: int = 0,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Run fused LN1+AdaLN1+to_qkv+QKNorm+RoPE+stats+D2D A2A on one shard."""
-    del k_chunk, n_sub  # Derived directly per d_model / head_dim in N-outer path.
     batch, seq_local, d_model = x.shape
     if head_dim != 128 or d_model % head_dim != 0:
         raise ValueError(f"Expected head_dim=128 dividing d_model={d_model}")
@@ -124,9 +118,9 @@ def qkv_rope_d2d_jax(
         x_pad, cos_pad, sin_pad = x, cos, sin
 
     if weights_kn is None:
-        if weight_layout == "kn" or w_qkv.shape == (d_model, 3 * d_model):
+        if w_qkv.shape == (d_model, 3 * d_model):
             weights_kn = True
-        elif weight_layout == "nk" or w_qkv.shape == (3 * d_model, d_model):
+        elif w_qkv.shape == (3 * d_model, d_model):
             weights_kn = False
         else:
             raise ValueError(f"Unexpected w_qkv shape {w_qkv.shape} for d_model={d_model}")
@@ -193,9 +187,6 @@ def get_qkv_rope_d2d_op(
     prescale: bool = True,
     block_rows: int = DEFAULT_BLOCK_ROWS,
     m_sub: int = DEFAULT_M_SUB,
-    k_chunk: int = DEFAULT_K_CHUNK,
-    n_sub: int = DEFAULT_N_SUB,
-    weight_layout: str = "auto",
     weights_kn: bool = False,
 ) -> Any:
     """Build cached ``torch.tpu.pallas.jax_op`` for fused QKV+RoPE+D2D."""
@@ -256,9 +247,6 @@ def get_qkv_rope_d2d_op(
                 prescale=prescale,
                 block_rows=block_rows,
                 m_sub=m_sub,
-                k_chunk=k_chunk,
-                n_sub=n_sub,
-                weight_layout=weight_layout,
                 weights_kn=weights_kn,
             )
             return (
@@ -390,11 +378,6 @@ def _init_mk_logger() -> logging.Logger:
 _logger = _init_mk_logger()
 
 WAN_MK_QKV_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV"
-WAN_MK_QKV_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_BLOCK_ROWS"
-WAN_MK_QKV_K_CHUNK_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_K_CHUNK"
-WAN_MK_QKV_N_SUB_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_N_SUB"
-WAN_MK_QKV_M_SUB_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_M_SUB"
-WAN_MK_QKV_WEIGHT_LAYOUT_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_WEIGHT_LAYOUT"
 _PATCHED_ATTR = "_tpu_wan_mk_qkv_patched"
 _LOGGED_MK_QKV_ACTIVE = False
 _LOGGED_MK_QKV_BYPASS = False
@@ -406,16 +389,6 @@ def _log_mk_qkv_bypass(reason: str) -> bool:
         _LOGGED_MK_QKV_BYPASS = True
         _logger.warning("Track C wan_mk_qkv bypassed: %s", reason)
     return False
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return default
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -433,17 +406,6 @@ def _env_flag(name: str, default: bool = False) -> bool:
 def wan_mk_qkv_enabled() -> bool:
     """Whether the fused QKV+RoPE+D2D megakernel is enabled."""
     return _env_flag(WAN_MK_QKV_ENV, False)
-
-
-def _mk_qkv_tiling() -> tuple[int, int, int, int, str]:
-    block_rows = _env_int(WAN_MK_QKV_BLOCK_ROWS_ENV, DEFAULT_BLOCK_ROWS)
-    m_sub = _env_int(WAN_MK_QKV_M_SUB_ENV, DEFAULT_M_SUB)
-    k_chunk = _env_int(WAN_MK_QKV_K_CHUNK_ENV, DEFAULT_K_CHUNK)
-    n_sub = _env_int(WAN_MK_QKV_N_SUB_ENV, DEFAULT_N_SUB)
-    weight_layout = (
-        os.environ.get(WAN_MK_QKV_WEIGHT_LAYOUT_ENV, "auto").strip().lower() or "auto"
-    )
-    return block_rows, m_sub, k_chunk, n_sub, weight_layout
 
 
 def _resolve_to_qkv_kn(to_qkv: Any, dim: int) -> bool | None:
@@ -543,12 +505,9 @@ def can_use_mk_qkv(
     if uly_size not in (1, 2) or attn.num_heads % 2 != 0:
         return _log_mk_qkv_bypass(f"uly_size={uly_size}, heads={attn.num_heads}")
 
-    block_rows, m_sub, _, _, weight_layout = _mk_qkv_tiling()
-    if weight_layout not in ("auto", "nk", "kn"):
-        return _log_mk_qkv_bypass(f"weight_layout={weight_layout}")
-    if seq_local % block_rows != 0 or block_rows % m_sub != 0:
+    if seq_local % DEFAULT_BLOCK_ROWS != 0:
         return _log_mk_qkv_bypass(
-            f"seq_local={seq_local}, block_rows={block_rows}, m_sub={m_sub}"
+            f"seq_local={seq_local}, block_rows={DEFAULT_BLOCK_ROWS}"
         )
     return True
 
@@ -580,17 +539,17 @@ def wan_self_attention_mk_qkv(
     )
     q_scale = (rope._resolve_softmax_scale(attn) * LOG2_E) if prescale else 1.0
     rope._set_qk_prescaled_flag(attn, prescale)
-    block_rows, m_sub, k_chunk, n_sub, weight_layout = _mk_qkv_tiling()
     weights_kn = bool(_resolve_to_qkv_kn(attn.to_qkv, dim))
     if not _LOGGED_MK_QKV_ACTIVE:
         _LOGGED_MK_QKV_ACTIVE = True
         _logger.info(
             "Track C wan_self_attention_mk_qkv ACTIVE: shape=%s layout=%s "
-            "weights_kn=%s tiling=%s",
+            "weights_kn=%s block_rows=%s m_sub=%s",
             tuple(hidden_states.shape),
             layout,
             weights_kn,
-            (block_rows, m_sub, k_chunk, n_sub, weight_layout),
+            DEFAULT_BLOCK_ROWS,
+            DEFAULT_M_SUB,
         )
 
     cos, sin = rotary_emb
@@ -604,11 +563,8 @@ def wan_self_attention_mk_qkv(
         uly_size,
         head_dim=head_dim,
         prescale=prescale,
-        block_rows=block_rows,
-        m_sub=m_sub,
-        k_chunk=k_chunk,
-        n_sub=n_sub,
-        weight_layout=weight_layout,
+        block_rows=DEFAULT_BLOCK_ROWS,
+        m_sub=DEFAULT_M_SUB,
         weights_kn=weights_kn,
     )
     q_u, k_u, v_u, stats_u = op(

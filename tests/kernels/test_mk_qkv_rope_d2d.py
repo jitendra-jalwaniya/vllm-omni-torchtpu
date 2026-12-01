@@ -166,8 +166,6 @@ def test_qkv_rope_d2d_cpu_interpret_parity(
         uly_size=1,
         block_rows=block_rows,
         m_sub=256,
-        k_chunk=256,
-        n_sub=256,
         interpret=True,
     )
 
@@ -306,8 +304,6 @@ def test_qkv_rope_d2d_tpu_stablehlo_export() -> None:
             uly_size=2,
             block_rows=256,
             m_sub=256,
-            k_chunk=1024,
-            n_sub=512,
         ),
         mesh=mesh,
         in_specs=(PartitionSpec(),) * 10,
