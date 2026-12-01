@@ -299,7 +299,9 @@ def test_rope_cache_fix_and_preblock_flush(
 
     monkeypatch.setattr(WanTransformer3DModel, "forward", fake_forward)
     monkeypatch.setattr(Wan22Pipeline, "diffuse", fake_diffuse)
-    monkeypatch.setattr(WanTransformer3DModel, "load_weights", lambda self, *a, **kw: [])
+    monkeypatch.setattr(
+        WanTransformer3DModel, "load_weights", lambda self, *a, **kw: []
+    )
 
     monkeypatch.setenv(wan_hlo_glue.WAN_E2_GAPS_OPT_ENV, "1")
     wan_hlo_glue.patch_wan_hlo_glue()

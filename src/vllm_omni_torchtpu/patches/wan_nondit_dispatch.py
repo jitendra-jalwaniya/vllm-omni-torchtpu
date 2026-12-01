@@ -18,8 +18,8 @@ gated by ``VLLM_OMNI_TPU_WAN_NONDIT_OPT=1`` and ``VLLM_OMNI_TPU_WAN_E2_GAPS_OPT=
 
 Under ``VLLM_OMNI_TPU_WAN_NONDIT_OPT=1``:
 1. UMT5 padding-mask D2H sync removal: avoids ``padding_mask.all()``
-   (``CopyTpuToCpu``) inside ``transformers.masking_utils._ignore_bidirectional_mask_sdpa``
-   by pre-computing ``all_ones`` on CPU inside ``encode_prompt``.
+   (``CopyTpuToCpu``) inside ``_ignore_bidirectional_mask_sdpa`` by
+   pre-computing ``all_ones`` on CPU inside ``encode_prompt``.
 2. Async CPU RNG overlap: runs CPU ``randn_tensor`` for ``prepare_latents``
    concurrently with ``encode_prompt``.
 3. DiT->VAE & early VAE chunk bubbles: fast single-parameter
