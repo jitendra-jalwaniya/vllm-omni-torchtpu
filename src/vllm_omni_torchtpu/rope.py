@@ -53,7 +53,6 @@ LOG2_E = 1.4426950408889634
 WAN_QKNORM_BHSD_ENV = "VLLM_OMNI_TPU_WAN_QKNORM_BHSD"
 WAN_QKV_BHSD_ENV = "VLLM_OMNI_TPU_WAN_QKV_BHSD"
 WAN_QKV_PRECOMPUTE_STATS_ENV = "VLLM_OMNI_TPU_WAN_QKV_PRECOMPUTE_STATS"
-WAN_QKV_STATS_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_QKV_STATS_BLOCK_ROWS"
 WAN_PRESCALE_QK_ENV = "VLLM_OMNI_TPU_WAN_PRESCALE_QK"
 # Signals ulysses_bhsd / ring_ulysses_bhsd not to double-wrap WanSelfAttention.forward.
 CALLS_ULYSSES_BHSD = True
@@ -78,11 +77,6 @@ def _wan_qkv_precompute_stats_enabled() -> bool:
 
 def _wan_prescale_qk_enabled() -> bool:
     return _env_enabled(WAN_PRESCALE_QK_ENV)
-
-
-def _wan_qkv_stats_block_rows() -> int:
-    raw = os.environ.get(WAN_QKV_STATS_BLOCK_ROWS_ENV, "").strip()
-    return int(raw) if raw else DEFAULT_QKV_STATS_BLOCK_ROWS
 
 
 @functools.cache
@@ -211,42 +205,6 @@ def _qk_norm_rope_op():
     op = pallas.jax_op("pallas::wan_qk_norm_rope", wan_qk_norm_rope)
 
     def fake(qkv, wq, wk, cos, sin, eps, head_dim):
-        shape = (qkv.shape[0], qkv.shape[1] // 3)
-        return qkv.new_empty(shape), qkv.new_empty(shape)
-
-    op.register_fake(fake)
-    return op
-
-
-@run_once
-def _qk_norm_rope_prescaled_op():
-    """Builds the torch custom op for ``qk_norm_rope`` with FP32 ``q_scale``."""
-
-    def wan_qk_norm_rope_prescaled(
-        qkv: jax.Array,
-        wq: jax.Array,
-        wk: jax.Array,
-        cos: jax.Array,
-        sin: jax.Array,
-        eps: float,
-        head_dim: int,
-        q_scale: float,
-    ) -> tuple[jax.Array, jax.Array]:
-        return qk_norm_rope(
-            qkv,
-            wq,
-            wk,
-            cos,
-            sin,
-            eps=eps,
-            head_dim=head_dim,
-            q_scale=q_scale,
-            k_scale=1.0,
-        )
-
-    op = pallas.jax_op("pallas::wan_qk_norm_rope_prescaled", wan_qk_norm_rope_prescaled)
-
-    def fake(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
         shape = (qkv.shape[0], qkv.shape[1] // 3)
         return qkv.new_empty(shape), qkv.new_empty(shape)
 
@@ -418,19 +376,6 @@ def _get_valid_local_len_tensor(
     return t
 
 
-@functools.cache
-def _provider_accepts_precomputed_stats(fn: Any) -> bool:
-    import inspect
-
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    if "precomputed_stats" in sig.parameters:
-        return True
-    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-
-
 def qk_norm_rope_op_for(_attn):
     """Return the default BSHD ``wan_qk_norm_rope`` custom op."""
     return _qk_norm_rope_op()
@@ -501,14 +446,6 @@ def wan_self_attention_fused(
     cos_3d = _table_3d(cos, seq, attn.head_dim)
     sin_3d = _table_3d(sin, seq, attn.head_dim)
     heads = (attn.num_heads, attn.head_dim)
-    prescale = (
-        _wan_prescale_qk_enabled()
-        and not getattr(getattr(attn, "attn", None), "causal", False)
-        and getattr(attn_metadata, "attn_mask", None) is None
-    )
-    q_scale = _resolve_softmax_scale(attn) * LOG2_E if prescale else 1.0
-    _set_qk_prescaled_flag(attn, prescale)
-
     from vllm_omni_torchtpu import attention as attn_mod
     from vllm_omni_torchtpu.patches import ulysses as ulysses_patches
 
@@ -535,15 +472,19 @@ def wan_self_attention_fused(
         and _wan_qkv_bhsd_enabled()
         and _wan_qkv_precompute_stats_enabled()
         and active_ring_uly_provider is not None
-        and _provider_accepts_precomputed_stats(
-            getattr(active_ring_uly_provider, "ring_ulysses_flash_attention", None)
-        )
     )
+    prescale = (
+        use_qkv_stats
+        and _wan_prescale_qk_enabled()
+        and not getattr(getattr(attn, "attn", None), "causal", False)
+        and getattr(attn_metadata, "attn_mask", None) is None
+    )
+    q_scale = _resolve_softmax_scale(attn) * LOG2_E if prescale else 1.0
+    _set_qk_prescaled_flag(attn, prescale)
+
     if use_qkv_stats:
         valid_len_t = _get_valid_local_len_tensor(attn, seq, qkv.device)
-        stats_op = _qkv_norm_rope_bhsd_stats_op(
-            _wan_qkv_stats_block_rows(), prescaled=prescale
-        )
+        stats_op = _qkv_norm_rope_bhsd_stats_op(prescaled=prescale)
         if prescale:
             query, key, value_bhsd, qkv_stats = stats_op(
                 qkv,
@@ -570,27 +511,15 @@ def wan_self_attention_fused(
     else:
         cos_2d = cos_3d.expand(batch, seq, attn.head_dim).reshape(batch * seq, -1)
         sin_2d = sin_3d.expand(batch, seq, attn.head_dim).reshape(batch * seq, -1)
-        if prescale:
-            query, key = _qk_norm_rope_prescaled_op()(
-                qkv.reshape(batch * seq, width),
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_2d,
-                sin_2d,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-                q_scale,
-            )
-        else:
-            query, key = _qk_norm_rope_op()(
-                qkv.reshape(batch * seq, width),
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_2d,
-                sin_2d,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-            )
+        query, key = _qk_norm_rope_op()(
+            qkv.reshape(batch * seq, width),
+            attn.norm_q.weight,
+            attn.norm_k.weight,
+            cos_2d,
+            sin_2d,
+            attn.norm_q.variance_epsilon,
+            attn.head_dim,
+        )
         query = query.reshape(batch, seq, *heads)
         key = key.reshape(batch, seq, *heads)
 

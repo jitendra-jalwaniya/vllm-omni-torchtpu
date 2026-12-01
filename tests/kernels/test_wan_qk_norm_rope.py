@@ -239,6 +239,11 @@ def test_qk_norm_rope_prescale_single_bf16_rounding_and_untouched_k(
 def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import sys
+
+    import vllm_omni_torchtpu
+    from vllm_omni_torchtpu.patches import ulysses as ulysses_patches
+
     batch, seq, heads, head_dim = 1, 16, 4, 128
     dim = heads * head_dim
     qkv_tensor = torch.randn(batch, seq, 3 * dim, dtype=torch.bfloat16)
@@ -247,12 +252,14 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
 
     seen_scales: list[float] = []
 
-    def fake_bshd_ps(qkv, wq, wk, c, s, eps, hd, q_scale):
-        seen_scales.append(q_scale)
-        return qkv[:, :dim].clone(), qkv[:, dim : 2 * dim].clone()
-
     def fake_stats_ps(qkv, wq, wk, c, s, vlen_t, eps, hd, q_scale):
         seen_scales.append(q_scale)
+        z = torch.zeros(batch, heads, seq, head_dim, dtype=qkv.dtype)
+        st = torch.ones(batch, heads, 2 * head_dim, dtype=torch.float32)
+        return z, z.clone(), z.clone(), st
+
+    def fake_stats_nops(qkv, wq, wk, c, s, vlen_t, eps, hd):
+        seen_scales.append(1.0)
         z = torch.zeros(batch, heads, seq, head_dim, dtype=qkv.dtype)
         st = torch.ones(batch, heads, 2 * head_dim, dtype=torch.float32)
         return z, z.clone(), z.clone(), st
@@ -262,11 +269,10 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
         return qkv[:, :dim].clone(), qkv[:, dim : 2 * dim].clone()
 
     monkeypatch.setattr(rope_mod, "_qk_norm_rope_op", lambda: fake_bshd_nops)
-    monkeypatch.setattr(rope_mod, "_qk_norm_rope_prescaled_op", lambda: fake_bshd_ps)
     monkeypatch.setattr(
         rope_mod,
         "_qkv_norm_rope_bhsd_stats_op",
-        lambda _br=384, prescaled=False: fake_stats_ps if prescaled else None,
+        lambda _br=384, prescaled=False: fake_stats_ps if prescaled else fake_stats_nops,
     )
 
     class _FakeAttnLayer:
@@ -296,22 +302,18 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
         dropout=lambda x: x,
     )
 
+    # Without ring stats (BSHD fallback), WAN_PRESCALE_QK must leave Q unscaled and flag False.
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_PRESCALE_QK", "1")
     monkeypatch.delenv("VLLM_OMNI_TPU_WAN_QKNORM_BHSD", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_QKV_BHSD", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_QKV_PRECOMPUTE_STATS", raising=False)
     rope_mod.wan_self_attention_fused(
         attn1, torch.zeros(batch, seq, dim, dtype=torch.bfloat16), (cos, sin)
     )
-    expected_scale = (head_dim**-0.5) * rope_mod.LOG2_E
-    assert seen_scales[-1] == pytest.approx(expected_scale)
-    assert attn1_layer._tpu_qk_prescaled is True
-    assert attn1_layer.attention._tpu_qk_prescaled is True
-    assert attn1_layer.ring_runner._tpu_qk_prescaled is True
-    assert getattr(attn2_layer, "_tpu_qk_prescaled", False) is False
-    assert getattr(attn2_layer.attention, "_tpu_qk_prescaled", False) is False
+    assert seen_scales[-1] == 1.0
+    assert attn1_layer._tpu_qk_prescaled is False
 
-    # Also test ulysses_flash_attention forwarding with PRESCALE (BSHD)
-    from vllm_omni_torchtpu.patches import ulysses as ulysses_patches
-
+    # BSHD ulysses_flash_attention fallback also keeps qk_prescaled=False.
     seen_uly: dict[str, object] = {}
     monkeypatch.setattr(
         ulysses_patches,
@@ -332,14 +334,10 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
         attn1, torch.zeros(batch, seq, dim, dtype=torch.bfloat16), (cos, sin)
     )
     assert seen_uly["q_shape"] == (batch, seq, heads, head_dim)
-    assert seen_uly["kw"] == {"qk_prescaled": True}
+    assert seen_uly["kw"] == {"qk_prescaled": False}
     assert rope_mod.CALLS_RING_ULYSSES_BHSD is True
 
-    # Also test fused 2D ring_ulysses_flash_attention provider hook with stats
-    import sys
-
-    import vllm_omni_torchtpu
-
+    # With ring_ulysses + stats enabled, PRESCALE propagates and isolates attn2_layer.
     seen_ring_uly: dict[str, object] = {}
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_QKNORM_BHSD", "1")
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_QKV_BHSD", "1")
@@ -366,30 +364,27 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
     rope_mod.wan_self_attention_fused(
         attn1, torch.zeros(batch, seq, dim, dtype=torch.bfloat16), (cos, sin)
     )
+    expected_scale = (head_dim**-0.5) * rope_mod.LOG2_E
+    assert seen_scales[-1] == pytest.approx(expected_scale)
+    assert attn1_layer._tpu_qk_prescaled is True
+    assert attn1_layer.attention._tpu_qk_prescaled is True
+    assert attn1_layer.ring_runner._tpu_qk_prescaled is True
+    assert getattr(attn2_layer, "_tpu_qk_prescaled", False) is False
+    assert getattr(attn2_layer.attention, "_tpu_qk_prescaled", False) is False
     assert seen_ring_uly["q_shape"] == (batch, heads, seq, head_dim)
     assert seen_ring_uly["kw"]["qk_prescaled"] is True
-    monkeypatch.delitem(
-        sys.modules, "vllm_omni_torchtpu.ring_ulysses_bhsd", raising=False
-    )
-    monkeypatch.delattr(vllm_omni_torchtpu, "ring_ulysses_bhsd", raising=False)
 
-    # Turning VLLM_OMNI_TPU_WAN_PRESCALE_QK off must reset _tpu_qk_prescaled to False
+    # Turning VLLM_OMNI_TPU_WAN_PRESCALE_QK off must reset _tpu_qk_prescaled to False.
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_PRESCALE_QK", "0")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_QKNORM_BHSD", raising=False)
-    monkeypatch.setattr(
-        ulysses_patches,
-        "can_use_ulysses_bhsd",
-        lambda a, h, m=None: False,
-        raising=False,
-    )
     rope_mod.wan_self_attention_fused(
         attn1, torch.zeros(batch, seq, dim, dtype=torch.bfloat16), (cos, sin)
     )
+    assert seen_scales[-1] == 1.0
     assert attn1_layer._tpu_qk_prescaled is False
     assert attn1_layer.attention._tpu_qk_prescaled is False
     assert attn1_layer.ring_runner._tpu_qk_prescaled is False
 
-    # Masked metadata must suppress prescale so SDPA fallbacks never double-scale
+    # Masked metadata must suppress prescale so fallbacks never double-scale.
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_PRESCALE_QK", "1")
     masked_meta = SimpleNamespace(
         attn_mask=torch.ones(batch, seq, dtype=torch.bool),
@@ -403,6 +398,10 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
     )
     assert seen_scales[-1] == 1.0
     assert attn1_layer._tpu_qk_prescaled is False
+    monkeypatch.delitem(
+        sys.modules, "vllm_omni_torchtpu.ring_ulysses_bhsd", raising=False
+    )
+    monkeypatch.delattr(vllm_omni_torchtpu, "ring_ulysses_bhsd", raising=False)
 
 
 @pytest.mark.parametrize(
@@ -630,9 +629,9 @@ def test_wan_qkv_precompute_stats_handoff_and_valid_local_len(
 
         return _run
 
-    def _fake_bshd_ps_op():
-        def _run(qkv_in, wq, wk, c, s, eps, hd, q_sc=1.0):
-            seen_qkv_calls.append(float(q_sc))
+    def _fake_bshd_op():
+        def _run(qkv_in, wq, wk, c, s, eps, hd):
+            seen_qkv_calls.append(1.0)
             z = torch.zeros(batch * seq, dim, dtype=qkv_in.dtype)
             return z, z.clone()
 
@@ -674,7 +673,7 @@ def test_wan_qkv_precompute_stats_handoff_and_valid_local_len(
         raising=False,
     )
     monkeypatch.setattr(rope_mod, "_qkv_norm_rope_bhsd_stats_op", _fake_stats_op)
-    monkeypatch.setattr(rope_mod, "_qk_norm_rope_prescaled_op", _fake_bshd_ps_op)
+    monkeypatch.setattr(rope_mod, "_qk_norm_rope_op", _fake_bshd_op)
     monkeypatch.setitem(
         sys.modules, "vllm_omni_torchtpu.ring_ulysses_bhsd", fake_ring_uly_mod
     )
@@ -694,7 +693,7 @@ def test_wan_qkv_precompute_stats_handoff_and_valid_local_len(
     assert len(seen_qkv_calls) == 1
     assert len(seen_stats_calls) == 0
     assert seen_ring_kw == {
-        "qk_prescaled": True,
+        "qk_prescaled": False,
         "has_value": False,
         "stats_shape": None,
     }
