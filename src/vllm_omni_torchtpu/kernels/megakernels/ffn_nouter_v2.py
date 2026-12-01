@@ -38,15 +38,15 @@ from jax.experimental import pallas as pl
 from jax.experimental.layout import Layout, with_layout_constraint
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_omni_torchtpu.kernels.megakernels.ffn_fused import (
-    _GELU_SQRT_2_OVER_PI,
-    _GELU_SQRT_2_OVER_PI_X_C,
-    BF16,
-    F32,
-    NUM_LANES,
-    NUM_SUBLANES,
-)
 from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
+
+NUM_SUBLANES = 8
+NUM_LANES = 128
+F32 = jnp.float32
+BF16 = jnp.bfloat16
+
+_GELU_SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
+_GELU_SQRT_2_OVER_PI_X_C = _GELU_SQRT_2_OVER_PI * 0.044715
 
 _SUB_M = 256
 _SUB_N = 256
