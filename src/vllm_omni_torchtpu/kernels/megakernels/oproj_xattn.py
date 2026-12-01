@@ -497,7 +497,6 @@ def _oproj_xattn_ring_attn_reva2a_op(
     head_dim: int,
     qk_prescaled: bool,
     kv_seq_len: int | None,
-    has_precomputed_stats: bool,
     fuse_final_norm: bool,
     weights_kn: bool = True,
 ) -> Any:
@@ -520,7 +519,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
         q: jax.Array,
         k: jax.Array,
         v: jax.Array,
-        stats: jax.Array | None,
+        stats: jax.Array,
         w_o1: jax.Array,
         b_o1: jax.Array,
         x_res: jax.Array,
@@ -540,7 +539,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
             scale=scale,
             kv_seq_len=kv_seq_len,
             qk_prescaled=qk_prescaled,
-            precomputed_stats=stats[None] if stats is not None else None,
+            precomputed_stats=stats[None],
             fuse_final_norm=fuse_final_norm,
         )[0]
         s_local = q.shape[1]
@@ -555,93 +554,16 @@ def _oproj_xattn_ring_attn_reva2a_op(
             uly_axis="uly",
         )
 
-    tag = "_st" if has_precomputed_stats else ""
     op_name = (
         f"pallas::wan_mk_attn_reva2a_{outer_size}_{ring_size}_{uly_size}"
-        f"_{heads}_{head_dim}_{kv_seq_len or 0}{tag}_{int(weights_kn)}"
+        f"_{heads}_{head_dim}_{kv_seq_len or 0}_st_{int(weights_kn)}"
     )
 
-    if has_precomputed_stats:
-
-        def _body_st(
-            q: jax.Array,
-            k: jax.Array,
-            v: jax.Array,
-            stats: jax.Array,
-            w_o1: jax.Array,
-            b_o1: jax.Array,
-            x_res: jax.Array,
-            gate1: jax.Array,
-            scale: float,
-        ) -> jax.Array:
-            return _run(
-                q[0, 0, 0],
-                k[0, 0, 0],
-                v[0, 0, 0],
-                stats[0, 0, 0],
-                w_o1,
-                b_o1,
-                x_res[0, 0, 0],
-                gate1,
-                scale,
-            )[None, None, None]
-
-        def _fn_st(
-            q: jax.Array,
-            k: jax.Array,
-            v: jax.Array,
-            stats: jax.Array,
-            w_o1: jax.Array,
-            b_o1: jax.Array,
-            x_res: jax.Array,
-            gate1: jax.Array,
-            scale: float,
-        ) -> jax.Array:
-            return jax.shard_map(
-                functools.partial(_body_st, scale=scale),
-                mesh=mesh,
-                in_specs=(
-                    spec_qk,
-                    spec_qk,
-                    spec_qk,
-                    spec_2d,
-                    spec_rep,
-                    spec_rep,
-                    spec_2d,
-                    spec_rep,
-                ),
-                out_specs=spec_2d,
-                check_vma=False,
-            )(q, k, v, stats, w_o1, b_o1, x_res, gate1)
-
-        op = torch_pallas.jax_op(
-            op_name,
-            _fn_st,
-            mesh=mesh,
-            input_partition_specs=(
-                spec_qk,
-                spec_qk,
-                spec_qk,
-                spec_2d,
-                spec_rep,
-                spec_rep,
-                spec_2d,
-                spec_rep,
-                None,
-            ),
-            output_partition_specs=(spec_2d,),
-        )
-        op.register_fake(
-            lambda q, k, v, stats, w_o1, b_o1, x_res, gate1, scale: x_res.new_empty(
-                x_res.shape
-            )
-        )
-        return op
-
-    def _body(
+    def _body_st(
         q: jax.Array,
         k: jax.Array,
         v: jax.Array,
+        stats: jax.Array,
         w_o1: jax.Array,
         b_o1: jax.Array,
         x_res: jax.Array,
@@ -652,7 +574,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
             q[0, 0, 0],
             k[0, 0, 0],
             v[0, 0, 0],
-            None,
+            stats[0, 0, 0],
             w_o1,
             b_o1,
             x_res[0, 0, 0],
@@ -660,10 +582,11 @@ def _oproj_xattn_ring_attn_reva2a_op(
             scale,
         )[None, None, None]
 
-    def _fn(
+    def _fn_st(
         q: jax.Array,
         k: jax.Array,
         v: jax.Array,
+        stats: jax.Array,
         w_o1: jax.Array,
         b_o1: jax.Array,
         x_res: jax.Array,
@@ -671,12 +594,13 @@ def _oproj_xattn_ring_attn_reva2a_op(
         scale: float,
     ) -> jax.Array:
         return jax.shard_map(
-            functools.partial(_body, scale=scale),
+            functools.partial(_body_st, scale=scale),
             mesh=mesh,
             in_specs=(
                 spec_qk,
                 spec_qk,
                 spec_qk,
+                spec_2d,
                 spec_rep,
                 spec_rep,
                 spec_2d,
@@ -684,16 +608,17 @@ def _oproj_xattn_ring_attn_reva2a_op(
             ),
             out_specs=spec_2d,
             check_vma=False,
-        )(q, k, v, w_o1, b_o1, x_res, gate1)
+        )(q, k, v, stats, w_o1, b_o1, x_res, gate1)
 
     op = torch_pallas.jax_op(
         op_name,
-        _fn,
+        _fn_st,
         mesh=mesh,
         input_partition_specs=(
             spec_qk,
             spec_qk,
             spec_qk,
+            spec_2d,
             spec_rep,
             spec_rep,
             spec_2d,
@@ -703,10 +628,11 @@ def _oproj_xattn_ring_attn_reva2a_op(
         output_partition_specs=(spec_2d,),
     )
     op.register_fake(
-        lambda q, k, v, w_o1, b_o1, x_res, gate1, scale: x_res.new_empty(x_res.shape)
+        lambda q, k, v, stats, w_o1, b_o1, x_res, gate1, scale: x_res.new_empty(
+            x_res.shape
+        )
     )
     return op
-
 
 @functools.cache
 def _mk_qkv_attn_reva2a_op(
@@ -1145,7 +1071,6 @@ def patch_wan_mk_oproj_xattn() -> None:
                     else:
                         qkv, _ = self.attn1.to_qkv(norm_hidden_states)
                         stats_op = rope_mod._qkv_norm_rope_bhsd_stats_op(
-                            rope_mod._wan_qkv_stats_block_rows(),
                             prescaled=prescale,
                         )
                         if prescale:
@@ -1179,7 +1104,6 @@ def patch_wan_mk_oproj_xattn() -> None:
                             self.attn1.head_dim,
                             prescale,
                             kv_seq_len,
-                            True,
                             True,
                             weights_kn=bool(o1_kn),
                         )
