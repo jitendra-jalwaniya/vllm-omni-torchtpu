@@ -589,9 +589,7 @@ def wan_ffn_up_v2(
     )
 
     w2d = (
-        jnp.transpose(w_up, (1, 0, 2)).reshape(dim, ffn_dim)
-        if w_up.ndim == 3
-        else w_up
+        jnp.transpose(w_up, (1, 0, 2)).reshape(dim, ffn_dim) if w_up.ndim == 3 else w_up
     )
     h = jnp.einsum("bsk,kn->bsn", xn, w2d) + b_up
     hf = h.astype(F32)
