@@ -56,8 +56,6 @@ NUM_LANES = 128
 LOG2_E = 1.4426950408889634
 DEFAULT_VMEM_LIMIT_BYTES = 58 * 1024 * 1024
 DEFAULT_BM = 512
-DEFAULT_BN = 512
-DEFAULT_BK = 1024
 LN_SUB_ROWS = 64
 
 _TN_DIM_NUMBERS = (((0,), (0,)), ((), ()))
@@ -90,18 +88,6 @@ def _choose_bm(seq_len: int, preferred_bm: int) -> int:
     if seq_len >= NUM_LANES and seq_len % NUM_LANES == 0:
         return NUM_LANES
     raise ValueError(f"seq_len ({seq_len}) must be a multiple of {NUM_LANES}")
-
-
-def _choose_block_dim(dim: int, preferred: int) -> int:
-    for cand in (preferred, 1280, 1024, 512, 256):
-        if (
-            cand >= 256
-            and cand % NUM_LANES == 0
-            and dim % cand == 0
-            and (cand // NUM_LANES) * NUM_LANES == cand
-        ):
-            return cand
-    raise ValueError(f"dim ({dim}) must be divisible by >=256 multiple of 128")
 
 
 def _dma_start(src: Any, dst: Any, sem: Any) -> None:
@@ -143,8 +129,6 @@ def _oproj_reva2a_kernel(
     dim: int,
     k_u: int,
     bm: int,
-    bn: int,
-    bk: int,
     uly_axis: str,
     weights_kn: bool = True,
 ) -> None:
@@ -156,7 +140,6 @@ def _oproj_reva2a_kernel(
     and accumulates ``(256, 256)`` FP32 tiles strictly in VREGs (zero VMEM
     accumulator spills).
     """
-    del bn, bk  # Fixed N-half=dim//2 and VREG sub-tiles (256x256).
     u = lax.axis_index(uly_axis)
     peer_u = 1 - u
     peer_id = {uly_axis: peer_u}
@@ -410,8 +393,6 @@ def oproj_reva2a_bhsd(
     weights_kn: bool = True,
     uly_axis: str = "uly",
     bm: int = DEFAULT_BM,
-    bn: int = DEFAULT_BN,
-    bk: int = DEFAULT_BK,
     collective_id: int = 7,
     vmem_limit_bytes: int | None = None,
     interpret: bool = False,
@@ -432,8 +413,6 @@ def oproj_reva2a_bhsd(
             f"MK-OPROJ-REVA2A expects uly=2 with out_ring=(2, {dim // 2}, S), got {out_ring.shape}"
         )
     eff_bm = _choose_bm(seq_len, bm)
-    eff_bn = _choose_block_dim(dim, bn)
-    eff_bk = _choose_block_dim(k_u, bk)
     n_m = seq_len // eff_bm
     vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
 
@@ -457,8 +436,6 @@ def oproj_reva2a_bhsd(
             dim=dim,
             k_u=k_u,
             bm=eff_bm,
-            bn=eff_bn,
-            bk=eff_bk,
             uly_axis=uly_axis,
             weights_kn=weights_kn,
         ),
