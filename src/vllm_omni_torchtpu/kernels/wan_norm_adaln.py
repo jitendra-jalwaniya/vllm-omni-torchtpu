@@ -11,15 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Single-pass in-VMEM Pallas LayerNorm and AdaLayerNorm kernels for Wan on TPU.
+"""Single-pass in-VMEM Pallas LayerNorm kernel for Wan on TPU.
 
-XLA lowers ``LayerNorm`` / ``AdaLayerNorm`` over ``(B, S, D)`` in two separate
-HBM sweeps: a ``multiply_reduce_fusion`` pass computing row mean/variance
-(reading ``x`` from HBM) followed by an elementwise normalize/scale/shift pass
-(re-reading ``x`` from HBM and writing ``out``). For Wan2.2 14B (``S=18944``,
-``D=5120``, ``185 MiB`` per activation), the redundant first HBM read costs
-``~0.35 s`` across ``norm1``, ``norm2``, and ``norm3``, and ``norm1`` triggers
-additional SparseCore D<->S transposes around ``S``-minor reduction.
+XLA lowers ``LayerNorm`` over ``(B, S, D)`` in two separate HBM sweeps: a
+``multiply_reduce_fusion`` pass computing row mean/variance (reading ``x`` from
+HBM) followed by an elementwise normalize/scale/shift pass (re-reading ``x``
+from HBM and writing ``out``).
 
 This kernel tiles ``(B, S, D)`` into D-minor ``(1, block_rows, D)`` VMEM
 windows, sub-tiles each window into VREG-friendly ``(sub_rows, chunk_c)``
@@ -147,10 +144,8 @@ def _norm_adaln_kernel(
     dim: int,
     chunk_c: int,
     eps: float,
-    has_adaln: bool,
     has_weight: bool,
     has_bias: bool,
-    precomputed_one_plus_s: bool,
 ) -> None:
     inv_dim = jnp.float32(1.0 / dim)
     n_r = block_rows // sub_rows
@@ -177,31 +172,10 @@ def _norm_adaln_kernel(
             y = (x - mean) * inv_std
             p1 = p1_ref[0, 0:1, sl]
             p2 = p2_ref[0, 0:1, sl]
-            if has_adaln:
-                if out_ref.dtype == jnp.bfloat16:
-                    # Match AdaLayerNorm.forward_native BF16 rounding steps:
-                    # bf16(ln(x)) * bf16(1 + scale) + bf16(shift).
-                    y16 = y.astype(jnp.bfloat16)
-                    one_plus_s = (
-                        p1.astype(jnp.bfloat16)
-                        if precomputed_one_plus_s
-                        else (jnp.float32(1.0) + p1.astype(jnp.float32)).astype(
-                            jnp.bfloat16
-                        )
-                    )
-                    y = y16 * one_plus_s + p2.astype(jnp.bfloat16)
-                else:
-                    one_plus_s = (
-                        p1.astype(jnp.float32)
-                        if precomputed_one_plus_s
-                        else jnp.float32(1.0) + p1.astype(jnp.float32)
-                    )
-                    y = y * one_plus_s + p2.astype(jnp.float32)
-            else:
-                if has_weight:
-                    y = y * p1.astype(jnp.float32)
-                if has_bias:
-                    y = y + p2.astype(jnp.float32)
+            if has_weight:
+                y = y * p1.astype(jnp.float32)
+            if has_bias:
+                y = y + p2.astype(jnp.float32)
             out_ref[0, r_sl, sl] = y.astype(out_ref.dtype)
 
     if n_r == 1:
@@ -230,7 +204,7 @@ def wan_layer_norm_adaln(
     p2: jax.Array,
     *,
     eps: float,
-    has_adaln: bool,
+    has_adaln: bool = False,
     has_weight: bool,
     has_bias: bool,
     block_rows: int = DEFAULT_NORM_BLOCK_ROWS,
@@ -239,7 +213,9 @@ def wan_layer_norm_adaln(
     vmem_limit_bytes: int | None = None,
     interpret: bool = False,
 ) -> jax.Array:
-    """Single-pass D-minor Pallas LayerNorm / AdaLayerNorm over ``(B, S, D)``."""
+    """Single-pass D-minor Pallas LayerNorm over ``(B, S, D)``."""
+    if has_adaln:
+        raise ValueError("wan_layer_norm_adaln: has_adaln=True is not supported.")
     if x.ndim != 3:
         raise ValueError(f"Expected 3D input (B, S, D), got shape {x.shape}.")
     batch, seq_len, dim = x.shape
@@ -250,12 +226,6 @@ def wan_layer_norm_adaln(
 
     if not interpret:
         x = with_layout_constraint(x, Layout((0, 1, 2)))
-
-    precomputed_one_plus_s = has_adaln and not has_weight and not has_bias
-    if precomputed_one_plus_s:
-        p1 = jnp.float32(1.0) + p1.astype(jnp.float32)
-        if x.dtype == jnp.bfloat16:
-            p1 = p1.astype(jnp.bfloat16)
 
     p1_b, pb1 = _broadcast_mod_param(p1, dim)
     p2_b, pb2 = _broadcast_mod_param(p2, dim)
@@ -292,10 +262,8 @@ def wan_layer_norm_adaln(
             dim=dim,
             chunk_c=eff_chunk_c,
             eps=eps,
-            has_adaln=has_adaln,
             has_weight=has_weight,
             has_bias=has_bias,
-            precomputed_one_plus_s=precomputed_one_plus_s,
         ),
         out_shape=jax.ShapeDtypeStruct((batch, seq_len, dim), x.dtype),
         grid=(batch, pl.cdiv(seq_len, eff_block_rows)),
