@@ -32,9 +32,6 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     ring_fixed_m_operands_from_stats,
     ring_flash_attention_uly_split_bhsd,
 )
-from vllm_omni_torchtpu.kernels.megakernels.attn_v3 import (
-    ring_flash_attention_uly_split_v3,
-)
 from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
     ATTN_V4_BLOCK_KV_ENV,
     _maybe_override_block_kv,
@@ -591,34 +588,6 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     assert dispatched.shape == ref.shape
     diff_d = np.abs(np.asarray(ref, np.float32) - np.asarray(dispatched, np.float32))
     assert float(diff_d.mean()) < 1e-4
-
-    # Also verify ring_flash_attention_uly_split_v3 accepts the Track C+D kwargs.
-    v3_sig_ok = _run_3d(
-        lambda qi, ki, vi, sti: ring_flash_attention_uly_split_v3(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            qk_prescaled=True,
-            zero_q_pad=True,
-            block_q_override=2560,
-            precomputed_stats=lax.all_to_all(
-                sti[0, 0, 0], "uly", split_axis=0, concat_axis=0, tiled=False
-            )[None],
-            precomputed_stats_already_uly_exchanged=True,
-            fuse_final_norm=True,
-            persistent=False,
-            interpret=True,
-        )[None, None],
-        qkv_sc,
-        k,
-        v,
-        stats,
-    )
-    assert v3_sig_ok.shape == ref.shape
 
     # Validate qkv_already_uly_exchanged=True without native split raises.
     with pytest.raises(ValueError, match="use_native_split=True"):

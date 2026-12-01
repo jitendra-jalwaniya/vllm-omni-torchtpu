@@ -65,12 +65,6 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     ring_fixed_m_operands_from_stats,
     ring_fixed_m_operands_uly_split,
 )
-from vllm_omni_torchtpu.kernels.megakernels.attn_v3 import (
-    _env_flag,
-    _make_persistent_step_fn,
-    _pad_and_concat_tails,
-    _ring_barrier,
-)
 
 ATTN_PRESCALE_ENV = "VLLM_OMNI_TPU_ATTN_PRESCALE"
 NUM_LANES = 128
@@ -100,6 +94,74 @@ ATTN_V4_BLOCK_KV_ENV = "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV"
 DEFAULT_V4_BLOCK_KV = 2304
 # VMEM guard: bkv=3072 at bq=4736 exhausts 64 MiB VMEM on register-spill slots.
 _MAX_V4_SCORE_TILE = 4736 * 2304
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _pad_and_concat_tails(
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    num_kv_heads: int,
+    s_main: int,
+    tail_lens: tuple[int, ...],
+) -> tuple[jax.Array | None, jax.Array | None, int, int]:
+    """Extracts and 8-aligns trailing valid KV rows across Ulysses shards."""
+    tot_tail = sum(tail_lens)
+    if tot_tail <= 0:
+        return None, None, 0, 0
+    pad_tail = ((tot_tail + NUM_SUBLANES - 1) // NUM_SUBLANES) * NUM_SUBLANES
+    k_parts = [
+        k[u * num_kv_heads : (u + 1) * num_kv_heads, s_main : s_main + tl, :]
+        for u, tl in enumerate(tail_lens)
+        if tl > 0
+    ]
+    v_parts = [
+        v[u * num_kv_heads : (u + 1) * num_kv_heads, s_main : s_main + tl, :]
+        for u, tl in enumerate(tail_lens)
+        if tl > 0
+    ]
+    k_tail = jnp.concatenate(k_parts, axis=1)
+    v_tail = jnp.concatenate(v_parts, axis=1)
+    if pad_tail > tot_tail:
+        k_tail = jnp.pad(k_tail, ((0, 0), (0, pad_tail - tot_tail), (0, 0)))
+        v_tail = jnp.pad(v_tail, ((0, 0), (0, pad_tail - tot_tail), (0, 0)))
+    return k_tail, v_tail, tot_tail, pad_tail
+
+
+def _ring_barrier(
+    ring_axis: str,
+    peer: Any,
+    bsem: Any = None,
+    *,
+    uly_axis: str | None = None,
+    uly_peer: Any = None,
+) -> None:
+    """Barrier across ring=2 peers (and optional uly=2 peer) before/after DMA."""
+    barrier = pltpu.get_barrier_semaphore()
+    pl.semaphore_signal(barrier, device_id={ring_axis: peer})
+    if uly_axis is not None and uly_peer is not None:
+        pl.semaphore_signal(barrier, device_id={uly_axis: uly_peer})
+        pl.semaphore_wait(barrier, 2)
+    else:
+        pl.semaphore_wait(barrier)
+    if bsem is not None:
+        pl.semaphore_signal(bsem, device_id={ring_axis: peer})
+        pl.semaphore_wait(bsem)
+
+
+def _make_persistent_step_fn(run_one_q_tile_fn: Any) -> Any:
+    """Module-level factory so lax.fori_loop avoids PF108 local closure lint."""
+
+    def _step(step: Any, _: None) -> None:
+        run_one_q_tile_fn(step)
+
+    return _step
 
 
 def attn_v4_enabled() -> bool:
