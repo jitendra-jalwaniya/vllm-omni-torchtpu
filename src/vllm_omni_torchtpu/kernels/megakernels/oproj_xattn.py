@@ -650,18 +650,12 @@ def _mk_qkv_attn_reva2a_op(
     o1_weights_kn: bool,
 ) -> Any:
     """One ``jax_op``: ``qkv_rope_d2d`` + ``ring_attn`` + ``oproj_reva2a``."""
-    import inspect
     from torch_tpu._internal import pallas as torch_pallas
 
     from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
         ring_flash_attention_uly_split_bhsd,
     )
     from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import qkv_rope_d2d_jax
-
-    supports_exchanged_stats = (
-        "precomputed_stats_already_uly_exchanged"
-        in inspect.signature(ring_flash_attention_uly_split_bhsd).parameters
-    )
 
     mesh = cast(Any, torch).tpu.pallas.get_pallas_mesh(
         axis_names=("batch", "ring", "uly"),
@@ -733,23 +727,19 @@ def _mk_qkv_attn_reva2a_op(
             k_bhsd = k_u[0].reshape(heads, s_local, head_dim)
             v_bhsd = v_u[0].reshape(heads, s_local, head_dim)
             st_bhsd = st_u[0].reshape(heads, 2 * head_dim)
-            attn_kwargs: dict[str, Any] = {
-                "uly_size": uly_size,
-                "ring_axis": "ring",
-                "uly_axis": "uly",
-                "scale": softmax_scale,
-                "kv_seq_len": kv_seq_len,
-                "qk_prescaled": prescale,
-                "precomputed_stats": st_bhsd[None],
-                "fuse_final_norm": fuse_final_norm,
-            }
-            if supports_exchanged_stats:
-                attn_kwargs["precomputed_stats_already_uly_exchanged"] = True
             out_ring = ring_flash_attention_uly_split_bhsd(
                 q_bhsd[None],
                 k_bhsd[None],
                 v_bhsd[None],
-                **attn_kwargs,
+                uly_size=uly_size,
+                ring_axis="ring",
+                uly_axis="uly",
+                scale=softmax_scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=prescale,
+                precomputed_stats=st_bhsd[None],
+                precomputed_stats_already_uly_exchanged=True,
+                fuse_final_norm=fuse_final_norm,
             )[0].reshape(uly_size, (heads // uly_size) * head_dim, s_local)
             out = oproj_reva2a_bhsd(
                 out_ring,
