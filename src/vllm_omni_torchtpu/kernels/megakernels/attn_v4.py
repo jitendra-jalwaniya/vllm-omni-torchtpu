@@ -60,7 +60,6 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     LOG2_E,
-    RING_FIXED_M_1PASS_ENV,
     RING_V_MAX_BOUND,
     ring_fixed_m_operands_from_stats,
     ring_fixed_m_operands_uly_split,
@@ -75,11 +74,9 @@ ATTN_V4_SPLIT_UK_ENV = "VLLM_OMNI_TPU_ATTN_V4_SPLIT_UK"
 ATTN_V4_HOIST_Q_ENV = "VLLM_OMNI_TPU_ATTN_V4_HOIST_Q"
 ATTN_V4_ROLL_INNER_ENV = "VLLM_OMNI_TPU_ATTN_V4_ROLL_INNER"
 ATTN_V4_FIXED_BKV_COMPUTE_ENV = "VLLM_OMNI_TPU_ATTN_V4_FIXED_BKV_COMPUTE"
-ATTN_V4_ONLINE_BKV_COMPUTE_ENV = "VLLM_OMNI_TPU_ATTN_V4_ONLINE_BKV_COMPUTE"
 ATTN_V4_SUB_Q_ENV = "VLLM_OMNI_TPU_ATTN_V4_SUB_Q"
 ATTN_V4_BKV_COMPUTE_IN_ENV = "VLLM_OMNI_TPU_ATTN_V4_BKV_COMPUTE_IN"
 ATTN_V4_PERSISTENT_ENV = "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT"
-ATTN_V4_PERSISTENT_BRANCH0_ENV = "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0"
 ATTN_V4_REMOTE_CHUNKS_ENV = "VLLM_OMNI_TPU_ATTN_V4_REMOTE_CHUNKS"
 ATTN_V4_FAST_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_V4_FAST_BARRIER"
 ATTN_V4_REV_D2D_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D"
@@ -183,7 +180,6 @@ class _V4KernelConfig:
     hoist_q: bool
     roll_inner: bool
     fixed_bkv_compute: int
-    online_bkv_compute: int
     sub_q: int
     bkv_compute_in: int
     remote_chunks: int
@@ -259,7 +255,6 @@ def _resolve_v4_config(
     hoist_q: bool | None = None,
     roll_inner: bool | None = None,
     fixed_bkv_compute: int | None = None,
-    online_bkv_compute: int | None = None,
     sub_q: int | None = None,
     bkv_compute_in: int | None = None,
     remote_chunks: int | None = None,
@@ -272,11 +267,6 @@ def _resolve_v4_config(
         _env_int(ATTN_V4_FIXED_BKV_COMPUTE_ENV, bkv)
         if fixed_bkv_compute is None
         else int(fixed_bkv_compute)
-    )
-    req_online = (
-        _env_int(ATTN_V4_ONLINE_BKV_COMPUTE_ENV, 256)
-        if online_bkv_compute is None
-        else int(online_bkv_compute)
     )
     req_sub_q = _env_int(ATTN_V4_SUB_Q_ENV, 0) if sub_q is None else int(sub_q)
     req_in = (
@@ -311,7 +301,6 @@ def _resolve_v4_config(
             else bool(roll_inner)
         ),
         fixed_bkv_compute=_resolve_bkv_compute(bkv, req_fixed),
-        online_bkv_compute=_resolve_bkv_compute(bkv, req_online),
         sub_q=req_sub_q,
         bkv_compute_in=req_in,
         remote_chunks=max(0, req_chunks),
@@ -333,160 +322,26 @@ def _resolve_v4_config(
     )
 
 
-def compute_per_tile_mk_uly_split(
-    query: jax.Array,
-    key: jax.Array,
-    value: jax.Array,
-    *,
-    bq: int,
-    uly_size: int,
-    score_scale: float,
-    ring_axis: str = "ring",
-    gate: float = FIXED_M_SAFE_BOUND,
-    v_max_bound: float = RING_V_MAX_BOUND,
-    v_ok: jax.Array | None = None,
-    kv_seq_len: int | None = None,
-    one_pass: bool | None = None,
-    q_sq_max_tiles: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array]:
-    """Computes per-``(total_q_head, q_tile)`` fixed-m metadata ``(2, U*H_u, q_tiles)``.
-
-    Allows fixed-m vs online softmax dispatch per ``(head, Q-tile)`` instead of
-    collapsing an entire head to online softmax when a single Q-tile exceeds the
-    safe ``gate_bound``.
-    """
-    eff_one_pass = (
-        _env_flag(RING_FIXED_M_1PASS_ENV) if one_pass is None else bool(one_pass)
-    )
-    b, uh_q, s_local, d_qk = query.shape
-    _, uh_kv, _, d_v = value.shape
-    if s_local % bq != 0:
-        raise ValueError(f"s_local={s_local} must be divisible by bq={bq}")
-    q_tiles = s_local // bq
-    h_q = uh_q // uly_size
-    h_kv = uh_kv // uly_size
-    s_total = uly_size * s_local
-    eff_kv = s_total if kv_seq_len is None else kv_seq_len
-
-    k5 = key.reshape(b, uly_size, h_kv, s_local, d_qk)
-    v5 = value.reshape(b, uly_size, h_kv, s_local, d_v)
-
-    valid_mask: jax.Array | None = None
-    if eff_kv < s_total:
-        if eff_kv <= 0:
-            raise ValueError(f"kv_seq_len must be positive, got {eff_kv}")
-        pos = (
-            jnp.arange(uly_size, dtype=jnp.int32)[:, None] * s_local
-            + jnp.arange(s_local, dtype=jnp.int32)[None, :]
-        )
-        valid_mask = (pos < eff_kv)[None, :, None, :]  # (1, U, 1, S_local)
-
-    if q_sq_max_tiles is not None:
-        if q_sq_max_tiles.shape != (b, uh_q, q_tiles):
-            raise ValueError(
-                f"Expected q_sq_max_tiles shape {(b, uh_q, q_tiles)}, "
-                f"got {q_sq_max_tiles.shape}"
-            )
-        qn_max_tile = jnp.sqrt(
-            jnp.maximum(q_sq_max_tiles.astype(jnp.float32), 0.0).max(axis=0)
-        )
-    else:
-        q_sq = (query.astype(jnp.float32) ** 2).sum(axis=-1)
-        if valid_mask is not None:
-            valid_q = jnp.broadcast_to(
-                valid_mask.reshape(1, uly_size, 1, s_local),
-                (1, uly_size, h_q, s_local),
-            ).reshape(1, uh_q, s_local)
-            q_sq = jnp.where(valid_q, q_sq, 0.0)
-        qn_max_tile = jnp.sqrt(q_sq.reshape(b, uh_q, q_tiles, bq).max(axis=(0, 3)))
-    if score_scale != 1.0:
-        qn_max_tile = qn_max_tile * abs(score_scale)
-
-    k32 = k5.astype(jnp.float32)
-    if valid_mask is not None:
-        k_masked = jnp.where(valid_mask[..., None], k32, 0.0)
-        k_mean_local = k_masked.sum(axis=(1, 3), keepdims=True) / float(eff_kv)
-    else:
-        k_masked = k32
-        k_mean_local = k32.mean(axis=(1, 3), keepdims=True)
-    k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
-    kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=(0, 1, 3))
-
-    if eff_one_pass:
-        k_sq = (k_masked * k_masked).sum(axis=-1)
-        kn_stat = jnp.sqrt(lax.pmax(k_sq.max(axis=(0, 1, 3)), axis_name=ring_axis))
-    else:
-        k_cent = k32 - k_mean_global
-        if valid_mask is not None:
-            k_cent = jnp.where(valid_mask[..., None], k_cent, 0.0)
-        k_cent_sq = (k_cent * k_cent).sum(axis=-1)
-        kn_stat = jnp.sqrt(lax.pmax(k_cent_sq.max(axis=(0, 1, 3)), axis_name=ring_axis))
-
-    rep = h_q // h_kv
-    if rep > 1:
-        kn_stat = jnp.repeat(kn_stat, rep)
-        kn_mean_norm = jnp.repeat(kn_mean_norm, rep)
-    kn_stat_u = jnp.tile(kn_stat, uly_size)[:, None]
-    kn_mean_u = jnp.tile(kn_mean_norm, uly_size)[:, None]
-
-    if eff_one_pass:
-        m_bound = qn_max_tile * kn_stat_u
-        gate_bound = qn_max_tile * (kn_stat_u + kn_mean_u)
-    else:
-        m_bound = qn_max_tile * (kn_stat_u + kn_mean_u)
-        gate_bound = qn_max_tile * (kn_stat_u + 2.0 * kn_mean_u)
-
-    if v_ok is None:
-        v_abs = jnp.abs(v5)
-        if valid_mask is not None:
-            v_abs = jnp.where(
-                valid_mask[..., None], v_abs, jnp.asarray(0, dtype=v_abs.dtype)
-            )
-        v_max_local = jnp.max(v_abs).astype(jnp.float32)
-        v_max_global = lax.pmax(v_max_local, axis_name=ring_axis)
-        v_ok = v_max_global <= v_max_bound
-
-    tile_ok = (gate_bound <= gate) & v_ok
-    mk_tiles = jnp.stack([jnp.ceil(m_bound), tile_ok.astype(jnp.float32)])
-    all_fixed_local = jnp.all(tile_ok).astype(jnp.int32)
-    all_fixed_global = lax.pmin(all_fixed_local, axis_name=ring_axis) > 0
-    return mk_tiles, all_fixed_global
-
-
 def _normalize_mk_for_kernel(
     mk: jax.Array,
     *,
     num_q_heads: int,
     uly_size: int,
-    q_tiles: int,
-) -> tuple[jax.Array, bool]:
-    """Returns 2D ``(2, entries)`` SMEM metadata and whether it is per-tile."""
+) -> jax.Array:
+    """Returns 2D ``(2, entries)`` SMEM metadata."""
     total_q_heads = num_q_heads * uly_size
     if mk.ndim == 2:
         if mk.shape[0] != 2:
             raise ValueError(f"Expected mk leading dim 2, got {mk.shape}")
         if mk.shape[1] == total_q_heads:
-            return mk.astype(jnp.float32), False
+            return mk.astype(jnp.float32)
         if mk.shape[1] == num_q_heads:
-            return jnp.tile(mk.astype(jnp.float32), (1, uly_size)), False
+            return jnp.tile(mk.astype(jnp.float32), (1, uly_size))
         raise ValueError(
             f"Incompatible mk shape {mk.shape} for "
             f"num_q_heads={num_q_heads}, uly_size={uly_size}"
         )
-    if mk.ndim == 3:
-        if mk.shape[0] != 2 or mk.shape[2] != q_tiles:
-            raise ValueError(
-                f"Expected per_tile_mk shape (2, H, {q_tiles}), got {mk.shape}"
-            )
-        if mk.shape[1] == num_q_heads:
-            mk = jnp.tile(mk, (1, uly_size, 1))
-        elif mk.shape[1] != total_q_heads:
-            raise ValueError(
-                f"Incompatible per_tile_mk heads {mk.shape[1]} "
-                f"vs {num_q_heads}/{total_q_heads}"
-            )
-        return mk.astype(jnp.float32).reshape(2, total_q_heads * q_tiles), True
-    raise ValueError(f"Expected mk ndim 2 or 3, got {mk.ndim}")
+    raise ValueError(f"Expected mk ndim 2, got {mk.ndim}")
 
 
 def _mask_kv_tail(
@@ -545,56 +400,6 @@ def _fixed_inner_step(
     return o_acc, l_acc
 
 
-def _online_inner_step(
-    q_sub: jax.Array,
-    k_chunk: jax.Array,
-    v_chunk: jax.Array,
-    o_acc: jax.Array,
-    m_acc: jax.Array,
-    l_acc: jax.Array,
-    *,
-    score_scale: float,
-    valid_len: int | None,
-    bkv_compute_in: int,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Single online-softmax update over one ``(bkv_c, sq)`` tile."""
-    qk = lax.dot_general(
-        k_chunk, q_sub, NT_DIM_NUMBERS, preferred_element_type=jnp.float32
-    )
-    if score_scale != 1.0:
-        qk = qk * score_scale
-    if valid_len is not None:
-        qk, v_chunk = _mask_kv_tail(qk, v_chunk, valid_len)
-
-    sv_dims = (((0,), (0,)), ((), ()))
-    rows = qk.shape[0]
-    step = (
-        bkv_compute_in
-        if (
-            0 < bkv_compute_in < rows
-            and valid_len is None
-            and rows % bkv_compute_in == 0
-        )
-        else rows
-    )
-    for off in range(0, rows, step):
-        qk_sl = qk[off : off + step] if step < rows else qk
-        v_sl = v_chunk[off : off + step] if step < rows else v_chunk
-        m_curr = qk_sl.max(axis=0)[None, :]
-        m_next = jnp.maximum(m_acc, m_curr)
-        s_curr = _exp2(qk_sl - m_next[0:1])
-        s_cast = s_curr.astype(q_sub.dtype)
-        l_curr = s_curr.sum(axis=0, keepdims=True).astype(jnp.float32)
-        alpha = _exp2(m_acc - m_next)
-        o_curr = lax.dot_general(
-            v_sl, s_cast, sv_dims, preferred_element_type=jnp.float32
-        )
-        o_acc = alpha[0:1, ...] * o_acc + o_curr
-        m_acc = m_next
-        l_acc = l_curr + alpha * l_acc
-    return o_acc, m_acc, l_acc
-
-
 def _run_fori(
     lo: int,
     hi: int,
@@ -626,21 +431,17 @@ def _compute_kv_block(
     v_buf: Any,
     o_sc: Any,
     l_sc: Any,
-    m_sc: Any,
     m_fixed: Any,
     *,
-    is_fixed: Any,
-    uniform_fixed: bool,
     bq: int,
     bkv: int,
     bkv_fixed: int,
-    bkv_online: int,
     num_sq: int,
     eff_sq: int,
     score_scale: float,
     cfg: _V4KernelConfig,
 ) -> None:
-    """Computes one ``(bkv, D)`` K/V block using fixed-m or online softmax."""
+    """Computes one ``(bkv, D)`` K/V block with the fixed-m update."""
     use_2d = num_sq == 1
 
     def _q_slice(si: int) -> Any:
@@ -714,101 +515,11 @@ def _compute_kv_block(
 
         _run_fori(0, n_sub, _body_ref, None, unroll=not cfg.roll_inner)
 
-    def _run_sub_online(si: int) -> None:
-        assert m_sc is not None
-        q_hoisted = _q_slice(si) if cfg.hoist_q else None
-        n_sub = bkv // bkv_online
-        if n_sub == 1:
-            q_sub = q_hoisted if q_hoisted is not None else _q_slice(si)
-            o_new, m_new, l_new = _online_inner_step(
-                q_sub,
-                k_buf[...],
-                v_buf[...],
-                _read_sc(o_sc, si, use_2d),
-                _read_sc(m_sc, si, use_2d),
-                _read_sc(l_sc, si, use_2d),
-                score_scale=score_scale,
-                valid_len=None,
-                bkv_compute_in=cfg.bkv_compute_in,
-            )
-            _write_sc(o_sc, si, o_new, use_2d)
-            _write_sc(m_sc, si, m_new, use_2d)
-            _write_sc(l_sc, si, l_new, use_2d)
-            return
-
-        if eff_sq <= 512:
-
-            def _body_carry(k_idx: Any, carry: tuple[jax.Array, jax.Array, jax.Array]):
-                o_acc, m_acc, l_acc = carry
-                q_sub = q_hoisted if q_hoisted is not None else _q_slice(si)
-                sk = pl.ds(k_idx * bkv_online, bkv_online)
-                return _online_inner_step(
-                    q_sub,
-                    k_buf[sk, :],
-                    v_buf[sk, :],
-                    o_acc,
-                    m_acc,
-                    l_acc,
-                    score_scale=score_scale,
-                    valid_len=None,
-                    bkv_compute_in=cfg.bkv_compute_in,
-                )
-
-            o_res, m_res, l_res = _run_fori(
-                0,
-                n_sub,
-                _body_carry,
-                (
-                    _read_sc(o_sc, si, use_2d),
-                    _read_sc(m_sc, si, use_2d),
-                    _read_sc(l_sc, si, use_2d),
-                ),
-                unroll=not cfg.roll_inner,
-            )
-            _write_sc(o_sc, si, o_res, use_2d)
-            _write_sc(m_sc, si, m_res, use_2d)
-            _write_sc(l_sc, si, l_res, use_2d)
-            return
-
-        def _body_ref(k_idx: Any, _: None) -> None:
-            q_sub = q_hoisted if q_hoisted is not None else _q_slice(si)
-            sk = pl.ds(k_idx * bkv_online, bkv_online)
-            o_new, m_new, l_new = _online_inner_step(
-                q_sub,
-                k_buf[sk, :],
-                v_buf[sk, :],
-                _read_sc(o_sc, si, use_2d),
-                _read_sc(m_sc, si, use_2d),
-                _read_sc(l_sc, si, use_2d),
-                score_scale=score_scale,
-                valid_len=None,
-                bkv_compute_in=cfg.bkv_compute_in,
-            )
-            _write_sc(o_sc, si, o_new, use_2d)
-            _write_sc(m_sc, si, m_new, use_2d)
-            _write_sc(l_sc, si, l_new, use_2d)
-
-        _run_fori(0, n_sub, _body_ref, None, unroll=not cfg.roll_inner)
-
     def _run_fixed_all() -> None:
         for si in range(num_sq):
             _run_sub_fixed(si)
 
-    def _run_online_all() -> None:
-        for si in range(num_sq):
-            _run_sub_online(si)
-
-    if uniform_fixed:
-        _run_fixed_all()
-        return
-
-    @pl.when(is_fixed)
-    def _do_fixed():
-        _run_fixed_all()
-
-    @pl.when(jnp.logical_not(is_fixed))
-    def _do_online():
-        _run_online_all()
+    _run_fixed_all()
 
 
 def _compute_tail_block(
@@ -817,14 +528,10 @@ def _compute_tail_block(
     vt_buf: Any,
     o_sc: Any,
     l_sc: Any,
-    m_sc: Any,
     m_fixed: Any,
     *,
-    is_fixed: Any,
-    uniform_fixed: bool,
     tot_tail: int,
     bkv_fixed: int,
-    bkv_online: int,
     num_sq: int,
     eff_sq: int,
     score_scale: float,
@@ -833,7 +540,7 @@ def _compute_tail_block(
     """Computes the ragged Ulysses-tail K/V block inside ``kt_buf/vt_buf``."""
     use_2d = num_sq == 1
 
-    def _tail_pass(bkv_c: int, *, fixed_pass: bool) -> None:
+    def _tail_pass(bkv_c: int) -> None:
         full_t = tot_tail // bkv_c
         rem_t = tot_tail % bkv_c
         aligned_rem = (
@@ -845,168 +552,83 @@ def _compute_tail_block(
             q_sub = q_buf[...] if use_2d else q_buf[pl.ds(si * eff_sq, eff_sq), :]
             o_acc = _read_sc(o_sc, si, use_2d)
             l_acc = _read_sc(l_sc, si, use_2d)
-            m_acc = None if fixed_pass else _read_sc(m_sc, si, use_2d)
 
             if full_t == 1:
                 sk = pl.ds(0, bkv_c)
-                if fixed_pass:
-                    o_acc, l_acc = _fixed_inner_step(
-                        q_sub,
-                        kt_buf[sk, :],
-                        vt_buf[sk, :],
-                        o_acc,
-                        l_acc,
-                        m_fixed,
-                        score_scale=score_scale,
-                        valid_len=None,
-                        bkv_compute_in=cfg.bkv_compute_in,
-                    )
-                else:
-                    assert m_acc is not None
-                    o_acc, m_acc, l_acc = _online_inner_step(
-                        q_sub,
-                        kt_buf[sk, :],
-                        vt_buf[sk, :],
-                        o_acc,
-                        m_acc,
-                        l_acc,
-                        score_scale=score_scale,
-                        valid_len=None,
-                        bkv_compute_in=cfg.bkv_compute_in,
-                    )
+                o_acc, l_acc = _fixed_inner_step(
+                    q_sub,
+                    kt_buf[sk, :],
+                    vt_buf[sk, :],
+                    o_acc,
+                    l_acc,
+                    m_fixed,
+                    score_scale=score_scale,
+                    valid_len=None,
+                    bkv_compute_in=cfg.bkv_compute_in,
+                )
             elif full_t > 1:
                 if eff_sq <= 512:
-                    if fixed_pass:
 
-                        def _t_fix(
-                            t_idx: Any,
-                            carry: tuple[jax.Array, jax.Array],
-                            _q: jax.Array = q_sub,
-                        ):
-                            sk = pl.ds(t_idx * bkv_c, bkv_c)
-                            return _fixed_inner_step(
-                                _q,
-                                kt_buf[sk, :],
-                                vt_buf[sk, :],
-                                carry[0],
-                                carry[1],
-                                m_fixed,
-                                score_scale=score_scale,
-                                valid_len=None,
-                                bkv_compute_in=cfg.bkv_compute_in,
-                            )
-
-                        o_acc, l_acc = _run_fori(
-                            0,
-                            full_t,
-                            _t_fix,
-                            (o_acc, l_acc),
-                            unroll=not cfg.roll_inner,
+                    def _t_fix(
+                        t_idx: Any,
+                        carry: tuple[jax.Array, jax.Array],
+                        _q: jax.Array = q_sub,
+                    ):
+                        sk = pl.ds(t_idx * bkv_c, bkv_c)
+                        return _fixed_inner_step(
+                            _q,
+                            kt_buf[sk, :],
+                            vt_buf[sk, :],
+                            carry[0],
+                            carry[1],
+                            m_fixed,
+                            score_scale=score_scale,
+                            valid_len=None,
+                            bkv_compute_in=cfg.bkv_compute_in,
                         )
-                    else:
-                        assert m_acc is not None
 
-                        def _t_onl(
-                            t_idx: Any,
-                            carry: tuple[jax.Array, jax.Array, jax.Array],
-                            _q: jax.Array = q_sub,
-                        ):
-                            sk = pl.ds(t_idx * bkv_c, bkv_c)
-                            return _online_inner_step(
-                                _q,
-                                kt_buf[sk, :],
-                                vt_buf[sk, :],
-                                carry[0],
-                                carry[1],
-                                carry[2],
-                                score_scale=score_scale,
-                                valid_len=None,
-                                bkv_compute_in=cfg.bkv_compute_in,
-                            )
-
-                        o_acc, m_acc, l_acc = _run_fori(
-                            0,
-                            full_t,
-                            _t_onl,
-                            (o_acc, m_acc, l_acc),
-                            unroll=not cfg.roll_inner,
-                        )
+                    o_acc, l_acc = _run_fori(
+                        0,
+                        full_t,
+                        _t_fix,
+                        (o_acc, l_acc),
+                        unroll=not cfg.roll_inner,
+                    )
                 else:
                     for t_idx in range(full_t):
                         sk = pl.ds(t_idx * bkv_c, bkv_c)
-                        if fixed_pass:
-                            o_acc, l_acc = _fixed_inner_step(
-                                q_sub,
-                                kt_buf[sk, :],
-                                vt_buf[sk, :],
-                                o_acc,
-                                l_acc,
-                                m_fixed,
-                                score_scale=score_scale,
-                                valid_len=None,
-                                bkv_compute_in=cfg.bkv_compute_in,
-                            )
-                        else:
-                            assert m_acc is not None
-                            o_acc, m_acc, l_acc = _online_inner_step(
-                                q_sub,
-                                kt_buf[sk, :],
-                                vt_buf[sk, :],
-                                o_acc,
-                                m_acc,
-                                l_acc,
-                                score_scale=score_scale,
-                                valid_len=None,
-                                bkv_compute_in=cfg.bkv_compute_in,
-                            )
+                        o_acc, l_acc = _fixed_inner_step(
+                            q_sub,
+                            kt_buf[sk, :],
+                            vt_buf[sk, :],
+                            o_acc,
+                            l_acc,
+                            m_fixed,
+                            score_scale=score_scale,
+                            valid_len=None,
+                            bkv_compute_in=cfg.bkv_compute_in,
+                        )
 
             if rem_t > 0:
                 start = full_t * bkv_c
                 sk = pl.ds(start, aligned_rem)
                 valid_len = None if rem_t == aligned_rem else rem_t
-                if fixed_pass:
-                    o_acc, l_acc = _fixed_inner_step(
-                        q_sub,
-                        kt_buf[sk, :],
-                        vt_buf[sk, :],
-                        o_acc,
-                        l_acc,
-                        m_fixed,
-                        score_scale=score_scale,
-                        valid_len=valid_len,
-                        bkv_compute_in=0,
-                    )
-                else:
-                    assert m_acc is not None
-                    o_acc, m_acc, l_acc = _online_inner_step(
-                        q_sub,
-                        kt_buf[sk, :],
-                        vt_buf[sk, :],
-                        o_acc,
-                        m_acc,
-                        l_acc,
-                        score_scale=score_scale,
-                        valid_len=valid_len,
-                        bkv_compute_in=0,
-                    )
+                o_acc, l_acc = _fixed_inner_step(
+                    q_sub,
+                    kt_buf[sk, :],
+                    vt_buf[sk, :],
+                    o_acc,
+                    l_acc,
+                    m_fixed,
+                    score_scale=score_scale,
+                    valid_len=valid_len,
+                    bkv_compute_in=0,
+                )
 
             _write_sc(o_sc, si, o_acc, use_2d)
             _write_sc(l_sc, si, l_acc, use_2d)
-            if not fixed_pass:
-                assert m_acc is not None
-                _write_sc(m_sc, si, m_acc, use_2d)
 
-    if uniform_fixed:
-        _tail_pass(bkv_fixed, fixed_pass=True)
-        return
-
-    @pl.when(is_fixed)
-    def _do_tail_fixed():
-        _tail_pass(bkv_fixed, fixed_pass=True)
-
-    @pl.when(jnp.logical_not(is_fixed))
-    def _do_tail_online():
-        _tail_pass(bkv_online, fixed_pass=False)
+    _tail_pass(bkv_fixed)
 
 
 def _plan_inline_tail(
@@ -1059,7 +681,6 @@ def persistent_ring_flash_attention_uly_split_v4(
     uly_axis: str | None = None,
     rev_d2d: bool = False,
     rev_d2d_t: bool = False,
-    fixed_mode: bool | str = True,
     out_dtype: Any | None = None,
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
@@ -1071,13 +692,6 @@ def persistent_ring_flash_attention_uly_split_v4(
         raise ValueError(
             f"persistent_v4 requires ring_size == 2, got {lax.axis_size(ring_axis)}"
         )
-    if fixed_mode is False:
-        mode_kind = "hybrid"
-    elif fixed_mode in (True, "hybrid"):
-        mode_kind = "fixed" if fixed_mode is True else "hybrid"
-    else:
-        raise ValueError(f"Unsupported fixed_mode={fixed_mode!r}")
-
     q3 = q[0] if q.ndim == 4 else q
     k3 = k[0] if k.ndim == 4 else k
     v3 = v[0] if v.ndim == 4 else v
@@ -1094,17 +708,12 @@ def persistent_ring_flash_attention_uly_split_v4(
 
     cfg = _resolve_v4_config(bsizes) if v4_config is None else v4_config
     num_sq, eff_sq = _q_subtile_config(bq, cfg.sub_q)
-    uniform_fixed = mode_kind == "fixed"
 
-    eff_rev_d2d = (
-        bool(rev_d2d) and (uly_axis is not None) and (uly_size == 2) and uniform_fixed
-    )
+    eff_rev_d2d = bool(rev_d2d) and (uly_axis is not None) and (uly_size == 2)
     eff_rev_d2d_t = eff_rev_d2d and bool(rev_d2d_t)
     eff_out_dtype = q3.dtype if out_dtype is None else out_dtype
 
-    mk_2d, has_per_tile_mk = _normalize_mk_for_kernel(
-        mk, num_q_heads=num_q_heads, uly_size=uly_size, q_tiles=q_tiles
-    )
+    mk_2d = _normalize_mk_for_kernel(mk, num_q_heads=num_q_heads, uly_size=uly_size)
 
     use_inline_tail, tail_copy_lens, rem_copy_len = _plan_inline_tail(
         s_local=s_local,
@@ -1153,7 +762,7 @@ def persistent_ring_flash_attention_uly_split_v4(
         False if (eff_rev_d2d and cfg.rev_d2d_safe_barrier) else skip_device_barrier
     )
     _, eff_disable_bc, eff_skip_barrier, _ = _resolve_compiler_flags(
-        uniform_fixed_m=uniform_fixed,
+        uniform_fixed_m=True,
         disable_bounds_checks=disable_bounds_checks,
         skip_device_barrier=eff_skip_override,
         cost_estimate=False,
@@ -1196,11 +805,6 @@ def persistent_ring_flash_attention_uly_split_v4(
         o_sc = refs[idx + 1]
         l_sc = refs[idx + 2]
         idx += 3
-        if uniform_fixed:
-            m_sc = None
-        else:
-            m_sc = refs[idx]
-            idx += 1
         k_vmem, v_vmem = refs[idx], refs[idx + 1]
         idx += 2
         if legacy_tail:
@@ -1483,7 +1087,6 @@ def persistent_ring_flash_attention_uly_split_v4(
             src_vt: Any,
             kvh: Any,
             m_fixed: Any,
-            is_fixed: Any,
         ) -> None:
             ck0, cv0 = _start_kv_dma(src_k, src_v, kvh, 0, 0, 0)
             leg_kt = leg_vt = None
@@ -1507,14 +1110,10 @@ def persistent_ring_flash_attention_uly_split_v4(
                         v_vmem.at[cur],
                         o_sc,
                         l_sc,
-                        m_sc,
                         m_fixed,
-                        is_fixed=is_fixed,
-                        uniform_fixed=uniform_fixed,
                         bq=bq,
                         bkv=bkv,
                         bkv_fixed=cfg.fixed_bkv_compute,
-                        bkv_online=cfg.online_bkv_compute,
                         num_sq=num_sq,
                         eff_sq=eff_sq,
                         score_scale=score_scale,
@@ -1547,14 +1146,10 @@ def persistent_ring_flash_attention_uly_split_v4(
                     v_vmem.at[last_slot],
                     o_sc,
                     l_sc,
-                    m_sc,
                     m_fixed,
-                    is_fixed=is_fixed,
-                    uniform_fixed=uniform_fixed,
                     bq=bq,
                     bkv=bkv,
                     bkv_fixed=cfg.fixed_bkv_compute,
-                    bkv_online=cfg.online_bkv_compute,
                     num_sq=num_sq,
                     eff_sq=eff_sq,
                     score_scale=score_scale,
@@ -1574,13 +1169,9 @@ def persistent_ring_flash_attention_uly_split_v4(
                             v_vmem.at[nxt_slot],
                             o_sc,
                             l_sc,
-                            m_sc,
                             m_fixed,
-                            is_fixed=is_fixed,
-                            uniform_fixed=uniform_fixed,
                             tot_tail=tot_tail,
                             bkv_fixed=cfg.fixed_bkv_compute,
-                            bkv_online=cfg.online_bkv_compute,
                             num_sq=num_sq,
                             eff_sq=eff_sq,
                             score_scale=score_scale,
@@ -1596,13 +1187,9 @@ def persistent_ring_flash_attention_uly_split_v4(
                             vt_vmem,
                             o_sc,
                             l_sc,
-                            m_sc,
                             m_fixed,
-                            is_fixed=is_fixed,
-                            uniform_fixed=uniform_fixed,
                             tot_tail=tot_tail,
                             bkv_fixed=cfg.fixed_bkv_compute,
-                            bkv_online=cfg.online_bkv_compute,
                             num_sq=num_sq,
                             eff_sq=eff_sq,
                             score_scale=score_scale,
@@ -1616,7 +1203,6 @@ def persistent_ring_flash_attention_uly_split_v4(
             kvh: Any,
             start_slot: int,
             m_fixed: Any,
-            is_fixed: Any,
             *,
             step_outer: Any,
             staged_remote: bool,
@@ -1654,14 +1240,10 @@ def persistent_ring_flash_attention_uly_split_v4(
                     v_vmem.at[cur],
                     o_sc,
                     l_sc,
-                    m_sc,
                     m_fixed,
-                    is_fixed=is_fixed,
-                    uniform_fixed=uniform_fixed,
                     bq=bq,
                     bkv=bkv,
                     bkv_fixed=cfg.fixed_bkv_compute,
-                    bkv_online=cfg.online_bkv_compute,
                     num_sq=num_sq,
                     eff_sq=eff_sq,
                     score_scale=score_scale,
@@ -1699,35 +1281,15 @@ def persistent_ring_flash_attention_uly_split_v4(
                     hn, qin = _decode_step(step + 1)
                     _start_q_dma(hn, qin, nxt_q)
 
-            mk_idx = h_q * q_tiles + qi if has_per_tile_mk else h_q
-            m_fixed = mk_ref[0, mk_idx] - FIXED_M_RECENTER
-            is_fixed = True if uniform_fixed else (mk_ref[1, mk_idx] > 0.5)
+            m_fixed = mk_ref[0, h_q] - FIXED_M_RECENTER
 
             if use_2d:
                 o_sc[...] = jnp.zeros_like(o_sc)
                 l_sc[...] = jnp.zeros_like(l_sc)
-                if m_sc is not None:
-
-                    @pl.when(is_fixed)
-                    def _init_fix_2d():
-                        m_sc[...] = jnp.full_like(m_sc, m_fixed)
-
-                    @pl.when(jnp.logical_not(is_fixed))
-                    def _init_onl_2d():
-                        m_sc[...] = jnp.full_like(m_sc, DEFAULT_MASK_VALUE)
             else:
                 for si in range(num_sq):
                     o_sc[si] = jnp.zeros_like(o_sc[si])
                     l_sc[si] = jnp.zeros_like(l_sc[si])
-                    if m_sc is not None:
-
-                        @pl.when(is_fixed)
-                        def _init_fix(_si: int = si):
-                            m_sc[_si] = jnp.full_like(m_sc[_si], m_fixed)
-
-                        @pl.when(jnp.logical_not(is_fixed))
-                        def _init_onl(_si: int = si):
-                            m_sc[_si] = jnp.full_like(m_sc[_si], DEFAULT_MASK_VALUE)
 
             if cfg.split_uk:
                 _run_hop_split_uk(
@@ -1738,7 +1300,6 @@ def persistent_ring_flash_attention_uly_split_v4(
                     vt_hbm,
                     kvh,
                     m_fixed,
-                    is_fixed,
                 )
                 _wait_remote_all(step)
                 _run_hop_split_uk(
@@ -1749,7 +1310,6 @@ def persistent_ring_flash_attention_uly_split_v4(
                     vt_rem_hbm,
                     kvh,
                     m_fixed,
-                    is_fixed,
                 )
             else:
                 q_tile_ref = q_vmem.at[cur_q]
@@ -1772,7 +1332,6 @@ def persistent_ring_flash_attention_uly_split_v4(
                     kvh,
                     hop0_start,
                     m_fixed,
-                    is_fixed,
                     step_outer=step,
                     staged_remote=False,
                 )
@@ -1800,13 +1359,9 @@ def persistent_ring_flash_attention_uly_split_v4(
                         vt_vmem,
                         o_sc,
                         l_sc,
-                        m_sc,
                         m_fixed,
-                        is_fixed=is_fixed,
-                        uniform_fixed=uniform_fixed,
                         tot_tail=tot_tail,
                         bkv_fixed=cfg.fixed_bkv_compute,
-                        bkv_online=cfg.online_bkv_compute,
                         num_sq=num_sq,
                         eff_sq=eff_sq,
                         score_scale=score_scale,
@@ -1820,13 +1375,9 @@ def persistent_ring_flash_attention_uly_split_v4(
                         v_vmem.at[tail0_slot],
                         o_sc,
                         l_sc,
-                        m_sc,
                         m_fixed,
-                        is_fixed=is_fixed,
-                        uniform_fixed=uniform_fixed,
                         tot_tail=tot_tail,
                         bkv_fixed=cfg.fixed_bkv_compute,
-                        bkv_online=cfg.online_bkv_compute,
                         num_sq=num_sq,
                         eff_sq=eff_sq,
                         score_scale=score_scale,
@@ -1840,7 +1391,6 @@ def persistent_ring_flash_attention_uly_split_v4(
                     kvh,
                     hop1_start,
                     m_fixed,
-                    is_fixed,
                     step_outer=step,
                     staged_remote=True,
                 )
@@ -1860,13 +1410,9 @@ def persistent_ring_flash_attention_uly_split_v4(
                         vt_vmem,
                         o_sc,
                         l_sc,
-                        m_sc,
                         m_fixed,
-                        is_fixed=is_fixed,
-                        uniform_fixed=uniform_fixed,
                         tot_tail=tot_tail,
                         bkv_fixed=cfg.fixed_bkv_compute,
-                        bkv_online=cfg.online_bkv_compute,
                         num_sq=num_sq,
                         eff_sq=eff_sq,
                         score_scale=score_scale,
@@ -1880,13 +1426,9 @@ def persistent_ring_flash_attention_uly_split_v4(
                         v_vmem.at[tail1_slot],
                         o_sc,
                         l_sc,
-                        m_sc,
                         m_fixed,
-                        is_fixed=is_fixed,
-                        uniform_fixed=uniform_fixed,
                         tot_tail=tot_tail,
                         bkv_fixed=cfg.fixed_bkv_compute,
-                        bkv_online=cfg.online_bkv_compute,
                         num_sq=num_sq,
                         eff_sq=eff_sq,
                         score_scale=score_scale,
@@ -2011,10 +1553,6 @@ def persistent_ring_flash_attention_uly_split_v4(
         pltpu.VMEM(o_sc_shape, jnp.float32),  # o_sc
         pltpu.VMEM(lm_sc_shape, jnp.float32),  # l_sc
     ]
-    if not uniform_fixed:
-        scratch_shapes.append(
-            pltpu.VMEM(lm_sc_shape, jnp.float32)  # m_sc
-        )
     scratch_shapes.extend(
         [
             pltpu.VMEM((2, bkv, head_dim_qk), jnp.bfloat16),  # k_vmem
@@ -2074,7 +1612,7 @@ def persistent_ring_flash_attention_uly_split_v4(
     compiler_params_kwargs: dict[str, Any] = {
         "flags": {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
         "vmem_limit_bytes": _splash_vmem_limit_bytes(),
-        "collective_id": 0 if uniform_fixed else 1,
+        "collective_id": 0,
     }
     if eff_disable_bc and s_local % NUM_SUBLANES == 0:
         compiler_params_kwargs["disable_bounds_checks"] = True
@@ -2147,8 +1685,6 @@ def ring_flash_attention_uly_split_v4(
     precomputed_stats: jax.Array | None = None,
     precomputed_stats_already_uly_exchanged: bool = False,
     fuse_final_norm: bool | None = None,
-    per_tile_mk: jax.Array | None = None,
-    persistent_branch0: bool | None = None,
     rev_d2d: bool | None = None,
     interpret: Any = False,
     v4_config: _V4KernelConfig | None = None,
@@ -2189,15 +1725,7 @@ def ring_flash_attention_uly_split_v4(
             uly_size=uly_size,
         )
 
-    if per_tile_mk is not None:
-        mk_arr = per_tile_mk
-        all_fixed_global = (
-            lax.pmin(
-                jnp.all(per_tile_mk[1] > 0.5).astype(jnp.int32), axis_name=ring_axis
-            )
-            > 0
-        )
-    elif precomputed_stats is not None:
+    if precomputed_stats is not None:
         kv_orig_len = uly_size * s_local if kv_seq_len is None else kv_seq_len
         mk_arr, all_fixed_global = ring_fixed_m_operands_from_stats(
             precomputed_stats,
@@ -2227,11 +1755,6 @@ def ring_flash_attention_uly_split_v4(
         )
 
     eff_persistent = _env_flag(ATTN_V4_PERSISTENT_ENV, True)
-    eff_branch0_pers = (
-        _env_flag(ATTN_V4_PERSISTENT_BRANCH0_ENV, False)
-        if persistent_branch0 is None
-        else bool(persistent_branch0)
-    )
     cfg = _resolve_v4_config(bsizes) if v4_config is None else v4_config
 
     q_bf16 = q.astype(jnp.bfloat16)
@@ -2262,7 +1785,6 @@ def ring_flash_attention_uly_split_v4(
                 uly_axis=uly_axis,
                 rev_d2d=eff_rev_d2d,
                 rev_d2d_t=eff_rev_d2d_t,
-                fixed_mode=True,
                 out_dtype=q.dtype,
                 disable_bounds_checks=disable_bounds_checks,
                 skip_device_barrier=skip_device_barrier,
@@ -2285,29 +1807,6 @@ def ring_flash_attention_uly_split_v4(
             if eff_rev_d2d_t:
                 return out_u.transpose(0, 1, 3, 2).reshape(1, uh, s_loc, head_dim_v)
             return out_u.reshape(1, uh, head_dim_v, s_loc)
-
-        def _pers_hybrid(_: None) -> jax.Array:
-            out_ring = persistent_ring_flash_attention_uly_split_v4(
-                q_bf16,
-                k_bf16,
-                v_bf16,
-                mk_arr,
-                bsizes,
-                uly_size=uly_size,
-                full_tiles=full_tiles,
-                tail_lens=tail_lens,
-                score_scale=score_scale,
-                ring_axis=ring_axis,
-                uly_axis=uly_axis,
-                rev_d2d=False,
-                fixed_mode="hybrid",
-                out_dtype=q.dtype,
-                disable_bounds_checks=disable_bounds_checks,
-                skip_device_barrier=skip_device_barrier,
-                interpret=interpret,
-                v4_config=cfg,
-            )
-            return _maybe_rev_d2d(out_ring)
 
         def _direct_hybrid_lse_scan(_: None) -> jax.Array:
             from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
@@ -2359,8 +1858,7 @@ def ring_flash_attention_uly_split_v4(
             assert o_acc is not None
             return _maybe_rev_d2d(o_acc.astype(q.dtype))
 
-        branch_0 = _pers_hybrid if eff_branch0_pers else _direct_hybrid_lse_scan
-        return lax.cond(all_fixed_global, _pers_fixed, branch_0, None)
+        return lax.cond(all_fixed_global, _pers_fixed, _direct_hybrid_lse_scan, None)
 
     # Non-persistent fallback (e.g. ring_size != 2).
     from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
