@@ -370,11 +370,10 @@ def test_wan_ffn_dn_v2_jaxpr_epilogue_dtypes():
     assert adds_f32 == [f32_dt] + [bf16_dt, f32_dt] * 4
 
 
-@pytest.mark.parametrize("hybrid_xla_up", [False, True])
-def test_wan_ffn_nouter_v2_end_to_end_interpret(hybrid_xla_up: bool):
+def test_wan_ffn_nouter_v2_end_to_end_interpret():
     rng = np.random.default_rng(7)
     seq_len, dim, ffn_dim = 256, 256, 256
-    cfg = _small_cfg(bk_up=128, bk_dn=128, hybrid_xla_up=hybrid_xla_up)
+    cfg = _small_cfg(bk_up=128, bk_dn=128, hybrid_xla_up=True)
 
     x = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
     scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
@@ -385,11 +384,7 @@ def test_wan_ffn_nouter_v2_end_to_end_interpret(hybrid_xla_up: bool):
     wd_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
     bd = _bf16_jax(rng, (dim,), scale=0.1)
 
-    wu_in = (
-        wan_kn_tile_pack.pack_kn(wu_nk)
-        if hybrid_xla_up
-        else wan_kn_tile_pack.pack_kn_chunks(wu_nk, cfg.bn_up, chunk_axis="n")
-    )
+    wu_in = wan_kn_tile_pack.pack_kn(wu_nk)
     wd_in = wan_kn_tile_pack.pack_kn_chunks(wd_nk, cfg.bn_dn, chunk_axis="n")
 
     out = ffn_nouter_v2.wan_ffn_nouter_v2(

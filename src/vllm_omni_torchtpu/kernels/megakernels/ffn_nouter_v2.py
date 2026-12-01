@@ -112,45 +112,6 @@ def exact_gelu_f32(y: jax.Array, impl: str = "tanh") -> jax.Array:
     return F32(0.5) * y * (F32(1.0) + lax.tanh(u))
 
 
-def _up_kernel(
-    x_ref: Any,  # (bm, D) BF16
-    w_ref: Any,  # (D, bn) BF16
-    b_ref: Any,  # (8, bn) FP32
-    g_ref: Any,  # (bm, bn) BF16
-    *,
-    bm: int,
-    bn: int,
-    dim: int,
-    bk: int,
-    ep_rows: int,
-    gelu_impl: str,
-) -> None:
-    n_k = dim // bk
-    for sn in range(0, bn, _SUB_N):
-        b_row = b_ref[0:1, sn : sn + _SUB_N].astype(BF16)
-        for sm in range(0, bm, _SUB_M):
-            acc = lax.dot(
-                x_ref[sm : sm + _SUB_M, 0:bk],
-                w_ref[0:bk, sn : sn + _SUB_N],
-                preferred_element_type=F32,
-            )
-            for ki in range(1, n_k):
-                k_sl = slice(ki * bk, (ki + 1) * bk)
-                acc = acc + lax.dot(
-                    x_ref[sm : sm + _SUB_M, k_sl],
-                    w_ref[k_sl, sn : sn + _SUB_N],
-                    preferred_element_type=F32,
-                )
-            for r_off in range(0, _SUB_M, ep_rows):
-                r_acc = slice(r_off, r_off + ep_rows)
-                r_sl = slice(sm + r_off, sm + r_off + ep_rows)
-                # Match TorchTPU F.linear rounding: bf16(acc) + bf16(bias).
-                h = (acc[r_acc, :].astype(BF16) + b_row).astype(F32)
-                g_ref[r_sl, sn : sn + _SUB_N] = exact_gelu_f32(h, gelu_impl).astype(
-                    BF16
-                )
-
-
 def _mouter_norm_up_kernel(
     x_ref: Any,  # (bm, D) BF16
     w_ref: Any,  # (D, bn) BF16
@@ -622,6 +583,11 @@ def wan_ffn_up_v2(
             g = with_layout_constraint(g, Layout((0, 1, 2)))
         return g
 
+    if not cfg.hybrid_xla_up:
+        raise ValueError(
+            "wan_ffn_up_v2 requires cfg.fuse_norm=True or cfg.hybrid_xla_up=True."
+        )
+
     xn = wan_layer_norm_adaln(
         x,
         scale,
@@ -633,66 +599,18 @@ def wan_ffn_up_v2(
         interpret=interpret,
     )
 
-    if cfg.hybrid_xla_up:
-        w2d = (
-            jnp.transpose(w_up, (1, 0, 2)).reshape(dim, ffn_dim)
-            if w_up.ndim == 3
-            else w_up
-        )
-        h = jnp.einsum("bsk,kn->bsn", xn, w2d) + b_up
-        hf = h.astype(F32)
-        u = hf * (F32(_GELU_SQRT_2_OVER_PI) + F32(_GELU_SQRT_2_OVER_PI_X_C) * (hf * hf))
-        acc_mode = getattr(getattr(lax, "AccuracyMode", None), "HIGHEST", None)
-        t = lax.tanh(u, accuracy=acc_mode) if acc_mode is not None else lax.tanh(u)
-        g = (F32(0.5) * hf * (F32(1.0) + t)).astype(x.dtype)
-        return lax.optimization_barrier(g)
-
-    chunk_packed = w_up.ndim == 3
-    n_chunks = ffn_dim // cfg.bn_up
-    n_m = seq_len // cfg.bm_up
-    b_up_8 = jnp.broadcast_to(
-        b_up.reshape(1, ffn_dim).astype(F32), (NUM_SUBLANES, ffn_dim)
+    w2d = (
+        jnp.transpose(w_up, (1, 0, 2)).reshape(dim, ffn_dim)
+        if w_up.ndim == 3
+        else w_up
     )
-    w_mode = pl.Buffered(cfg.w_buf_up)
-    if chunk_packed:
-        w_spec = pl.BlockSpec(
-            (None, dim, cfg.bn_up), lambda ci, mi: (ci, 0, 0), pipeline_mode=w_mode
-        )
-    else:
-        w_spec = pl.BlockSpec(
-            (dim, cfg.bn_up), lambda ci, mi: (0, ci), pipeline_mode=w_mode
-        )
-
-    cparams = _cparams(cfg, interpret)
-
-    def _run_one(xn_2d: jax.Array) -> jax.Array:
-        return pl.pallas_call(
-            functools.partial(
-                _up_kernel,
-                bm=cfg.bm_up,
-                bn=cfg.bn_up,
-                dim=dim,
-                bk=cfg.bk_up,
-                ep_rows=cfg.ep_rows_up,
-                gelu_impl=cfg.gelu_impl,
-            ),
-            out_shape=jax.ShapeDtypeStruct((seq_len, ffn_dim), x.dtype),
-            grid=(n_chunks, n_m),
-            in_specs=[
-                pl.BlockSpec((cfg.bm_up, dim), lambda ci, mi: (mi, 0)),
-                w_spec,
-                pl.BlockSpec((NUM_SUBLANES, cfg.bn_up), lambda ci, mi: (0, ci)),
-            ],
-            out_specs=pl.BlockSpec((cfg.bm_up, cfg.bn_up), lambda ci, mi: (mi, ci)),
-            compiler_params=cparams,
-            interpret=interpret,
-            name="wan_ffn_up_v2",
-        )(xn_2d, w_up, b_up_8)
-
-    g = _run_one(xn[0])[None] if batch == 1 else jax.vmap(_run_one)(xn)
-    if not interpret:
-        g = with_layout_constraint(g, Layout((0, 1, 2)))
-    return g
+    h = jnp.einsum("bsk,kn->bsn", xn, w2d) + b_up
+    hf = h.astype(F32)
+    u = hf * (F32(_GELU_SQRT_2_OVER_PI) + F32(_GELU_SQRT_2_OVER_PI_X_C) * (hf * hf))
+    acc_mode = getattr(getattr(lax, "AccuracyMode", None), "HIGHEST", None)
+    t = lax.tanh(u, accuracy=acc_mode) if acc_mode is not None else lax.tanh(u)
+    g = (F32(0.5) * hf * (F32(1.0) + t)).astype(x.dtype)
+    return lax.optimization_barrier(g)
 
 
 @functools.partial(jax.jit, static_argnames=("cfg", "interpret"))

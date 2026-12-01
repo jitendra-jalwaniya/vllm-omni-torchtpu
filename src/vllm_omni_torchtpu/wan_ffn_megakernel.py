@@ -24,8 +24,6 @@ FP32 accumulation, exact FP32 tanh-GELU):
      - ``nouter_hybrid`` (default): single-pass Pallas ``wan_layer_norm_adaln``
        + XLA ``(K, N)`` ``W_up`` + exact FP32 ``lax.tanh`` GELU + flat 2D-grid
        N-outer Pallas ``wan_ffn_dn_v2`` (1x weight read, 97.3% MXU, 0% spill).
-     - ``nouter_pallas``: flat 2D-grid N-outer Pallas for both ``W_up`` and
-       ``W_dn``.
    Set ``VLLM_OMNI_TPU_WAN_MK_FFN_REPLACE_WEIGHTS=1`` (default) to release the
    original ``(N, K)`` HBM weight after one-time packing (zero static HBM bloat).
 
@@ -483,10 +481,10 @@ def patch_wan_ffn_megakernel() -> None:
         return
 
     mode = os.environ.get(f"{WAN_MK_FFN_ENV}_MODE", "nouter_hybrid").strip().lower()
-    if mode not in ("nouter_hybrid", "nouter_pallas", "mouter_up"):
+    if mode not in ("nouter_hybrid", "mouter_up"):
         raise ValueError(
             f"Unknown {WAN_MK_FFN_ENV}_MODE={mode!r}; expected "
-            "'nouter_hybrid', 'nouter_pallas', or 'mouter_up'."
+            "'nouter_hybrid' or 'mouter_up'."
         )
     cfg = _nouter_cfg(
         hybrid_xla_up=(mode == "nouter_hybrid"),
