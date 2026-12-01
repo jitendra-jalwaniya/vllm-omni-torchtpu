@@ -459,7 +459,7 @@ def test_ppermute_halo_fake_stablehlo_and_fallback(monkeypatch):
             torch.tpu.pallas,
             "get_pallas_mesh",
             lambda axis_names, mesh_shape: jax.sharding.Mesh(
-                jax.devices("cpu")[: mesh_shape[0]], axis_names
+                jax.local_devices()[: mesh_shape[0]], axis_names
             ),
         )
         op5 = wan_vae._build_halo_ppermute_cat_op(
@@ -480,7 +480,7 @@ def test_ppermute_halo_fake_stablehlo_and_fallback(monkeypatch):
         arr = jnp.zeros((4, 1, 8, 2, 6, 10), dtype=jnp.bfloat16)
         from jax.sharding import PartitionSpec
 
-        m = jax.sharding.Mesh(jax.devices("cpu")[:4], ("sp",))
+        m = jax.sharding.Mesh(jax.local_devices()[:4], ("sp",))
         spec = PartitionSpec("sp", None, None, None, None, None)
         fwd_perm = [(i, i + 1) for i in range(3)]
         bwd_perm = [(i + 1, i) for i in range(3)]

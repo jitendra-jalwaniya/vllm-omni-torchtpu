@@ -61,6 +61,7 @@ def test_fold_subpixel_2x3_matches_nearest_conv2d() -> None:
             (1, 1),
             "VALID",
             dimension_numbers=("NHWC", "HWIO", "NHWC"),
+            precision=lax.Precision.HIGHEST,
         )
     )[0]  # (2*h, 2*w, co)
 
@@ -160,25 +161,28 @@ def test_fast_time_conv_matches_causal_conv3d() -> None:
 
 def test_f0_2d_shortcut_is_bit_identical_to_causal_conv3d() -> None:
     rng = np.random.default_rng(4)
-    x0 = jnp.asarray(rng.standard_normal((1, 1, 8, 9, 12)) * 0.5, jnp.bfloat16)
-    w = jnp.asarray(rng.standard_normal((3, 3, 3, 12, 16)) * 0.2, jnp.bfloat16)
-    ref = lax.conv_general_dilated(
-        jnp.pad(x0, ((0, 0), (2, 0), (0, 0), (0, 0), (0, 0))),
-        w,
-        (1, 1, 1),
-        "VALID",
-        dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
-        preferred_element_type=jnp.float32,
-    )
-    got = lax.conv_general_dilated(
-        x0[0],
-        w[2],
-        (1, 1),
-        "VALID",
-        dimension_numbers=("NHWC", "HWIO", "NHWC"),
-        preferred_element_type=jnp.float32,
-    )[None]
-    assert bool(jnp.array_equal(got, ref))
+    # Pin to CPU: XLA:TPU lowers 3D NDHWC and 2D NHWC convs with different
+    # FP32 MXU summation orders, breaking strict bit-for-bit equality.
+    with jax.default_device(jax.devices("cpu")[0]):
+        x0 = jnp.asarray(rng.standard_normal((1, 1, 8, 9, 12)) * 0.5, jnp.bfloat16)
+        w = jnp.asarray(rng.standard_normal((3, 3, 3, 12, 16)) * 0.2, jnp.bfloat16)
+        ref = lax.conv_general_dilated(
+            jnp.pad(x0, ((0, 0), (2, 0), (0, 0), (0, 0), (0, 0))),
+            w,
+            (1, 1, 1),
+            "VALID",
+            dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
+            preferred_element_type=jnp.float32,
+        )
+        got = lax.conv_general_dilated(
+            x0[0],
+            w[2],
+            (1, 1),
+            "VALID",
+            dimension_numbers=("NHWC", "HWIO", "NHWC"),
+            preferred_element_type=jnp.float32,
+        )[None]
+        assert bool(jnp.array_equal(got, ref))
 
 
 def test_extract_conv_wb_unwraps_wrapper_and_slices_lane_pad() -> None:
