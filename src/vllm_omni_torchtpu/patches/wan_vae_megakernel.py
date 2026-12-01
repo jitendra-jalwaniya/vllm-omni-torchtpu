@@ -17,16 +17,11 @@ Strictly **100% math-exact** (BF16 weights/activations, FP32 accumulation, exact
 FP32 RMSNorm+SiLU, exact causal padding, exact 2D (2x4) spatial inter-TC halos
 and corner pixels) and **default OFF**.
 
-Enable via:
-  - ``VLLM_OMNI_WAN_VAE_JAX_WHOLE=1``: replace the 21-chunk PyTorch loop inside
-    ``wan_spatial_shard.spatial_shard_decode`` with a single 8-rank
-    ``torch.tpu.pallas.jax_op`` over a 1D ``("sp",)`` mesh executing explicit
-    2D ``(2, 4)`` spatial sharding (``360x320`` pixels/TC at 720p).
-  - ``VLLM_OMNI_WAN_VAE_JAX_WHOLE_OPT``: ``"O1"`` (default, ~20-25 s cold
-    compile vs ~86 s baseline) or ``"O2"`` (max warm decode speed).
-  - ``VLLM_OMNI_WAN_VAE_JAX_WHOLE_VMEM_KIB``: scoped VMEM limit in KiB applied
-    exclusively to the VAE ``jax_op`` (default ``60416``; DiT and scheduler
-    scopes remain completely isolated).
+Enable via ``VLLM_OMNI_WAN_VAE_JAX_WHOLE=1``: replaces the 21-chunk PyTorch loop
+inside ``wan_spatial_shard.spatial_shard_decode`` with a single 8-rank
+``torch.tpu.pallas.jax_op`` over a 1D ``("sp",)`` mesh executing explicit
+2D ``(2, 4)`` spatial sharding (``360x320`` pixels/TC at 720p), compiled with
+scoped XLA options (``O1``, ``60416`` KiB VMEM) isolated to the VAE op.
 
 Design summary (TPU v7x):
   - Two-pass exact causal chunking: frame ``f0`` (1 latent frame, exact 2D
@@ -60,7 +55,6 @@ from __future__ import annotations
 import functools
 import inspect
 import math
-import os
 from typing import Any
 
 import numpy as np
@@ -72,13 +66,10 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 WAN_VAE_JAX_WHOLE_ENV = "VLLM_OMNI_WAN_VAE_JAX_WHOLE"
-WAN_VAE_JAX_WHOLE_OPT_ENV = "VLLM_OMNI_WAN_VAE_JAX_WHOLE_OPT"
-WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV = "VLLM_OMNI_WAN_VAE_JAX_WHOLE_VMEM_KIB"
 
 _PATCHED_ATTR = "_tpu_wan_vae_jax_whole_patched"
 _WEIGHT_CACHE_ATTR = "_tpu_wan_vae_jax_whole_weights"
 _FALLBACK_LOGGED_ATTR = "_tpu_wan_vae_jax_whole_fallback_logged"
-_VALID_OPT_LEVELS = frozenset({"O0", "O1", "O2", "O3"})
 
 # Explicit 2D (2 rows x 4 cols) neighbor permutations on a 1D ("sp",) mesh of 8 ranks.
 # Acyclic: XLA zero-fills out-of-bounds outer borders automatically.
@@ -91,30 +82,6 @@ _PERM_W_BWD = [(1, 0), (2, 1), (3, 2), (5, 4), (6, 5), (7, 6)]
 _WORLD_SIZE = 8
 _MESH_H = 2
 _MESH_W = 4
-
-
-def _read_opt_level() -> str:
-    raw = os.environ.get(WAN_VAE_JAX_WHOLE_OPT_ENV, "O1").strip().upper()
-    if not raw:
-        return "O1"
-    if raw not in _VALID_OPT_LEVELS:
-        raise ValueError(
-            f"{WAN_VAE_JAX_WHOLE_OPT_ENV} must be one of "
-            f"{sorted(_VALID_OPT_LEVELS)}, got {raw!r}"
-        )
-    return raw
-
-
-def _read_vmem_kib() -> int:
-    raw = os.environ.get(WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV, "60416").strip()
-    if not raw:
-        return 60416
-    val = int(raw)
-    if val < 32768:
-        raise ValueError(
-            f"{WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV} must be >= 32768, got {val}"
-        )
-    return val
 
 
 def fold_subpixel_2x3_oihw(w_oihw: np.ndarray) -> dict[str, np.ndarray]:
@@ -702,7 +669,7 @@ def _pack_vae_weights(vae: Any) -> tuple[torch.Tensor, ...] | None:
         tmap[f"u3.r{ri}.nk2"] = pack_conv3d_oidhw_to_nk(c2[0])
         tmap[f"u3.r{ri}.b2"] = c2[1].contiguous()
 
-    # norm_out + conv_out (allow_out_slice handles DIST_CONV_OUT_LANE_PAD=1)
+    # norm_out + conv_out (allow_out_slice handles lane-padded conv_out weights)
     gno = _extract_rms_gamma_f32s(decoder.norm_out, 96)
     co = _extract_conv_wb(
         decoder.conv_out, expected_shape=(3, 96, 3, 3, 3), allow_out_slice=True
@@ -2504,9 +2471,7 @@ def patch_wan_vae_jax_whole() -> None:
     if not env_bool(WAN_VAE_JAX_WHOLE_ENV, False)():
         return
 
-    opt_level = _read_opt_level()
-    vmem_kib = _read_vmem_kib()
-    vmem_limit_bytes = min(56 * 1024 * 1024, (vmem_kib - 2048) * 1024)
+    vmem_limit_bytes = 56 * 1024 * 1024
 
     from diffusers.models.autoencoders.vae import DecoderOutput
     from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
@@ -2516,8 +2481,8 @@ def patch_wan_vae_jax_whole() -> None:
         return
 
     compiler_opts = {
-        "xla_tpu_scoped_vmem_limit_kib": str(vmem_kib),
-        "xla_optimization_level": opt_level,
+        "xla_tpu_scoped_vmem_limit_kib": "60416",
+        "xla_optimization_level": "O1",
     }
 
     def _whole_spatial_shard_decode(
@@ -2602,8 +2567,7 @@ def patch_wan_vae_jax_whole() -> None:
     wan_spatial_shard._tpu_orig_spatial_shard_decode = orig_decode
     wan_spatial_shard.spatial_shard_decode = _whole_spatial_shard_decode
     logger.info(
-        "Applied TPU patch: whole-VAE Pallas megakernel (%s=1, opt=%s, vmem=%d KiB).",
+        "Applied TPU patch: whole-VAE Pallas megakernel "
+        "(%s=1, opt=O1, vmem=60416 KiB).",
         WAN_VAE_JAX_WHOLE_ENV,
-        opt_level,
-        vmem_kib,
     )

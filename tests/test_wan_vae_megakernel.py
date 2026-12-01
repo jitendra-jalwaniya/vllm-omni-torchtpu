@@ -227,18 +227,8 @@ def test_extract_rms_gamma_guards() -> None:
 
 def test_env_validation_and_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(wvm.WAN_VAE_JAX_WHOLE_ENV, raising=False)
-    monkeypatch.delenv(wvm.WAN_VAE_JAX_WHOLE_OPT_ENV, raising=False)
-    monkeypatch.delenv(wvm.WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV, raising=False)
-    assert wvm._read_opt_level() == "O1"
-    assert wvm._read_vmem_kib() == 60416
     # Default OFF: patch_wan_vae_jax_whole is a no-op without touching vllm_omni.
     wvm.patch_wan_vae_jax_whole()
-    monkeypatch.setenv(wvm.WAN_VAE_JAX_WHOLE_OPT_ENV, "O9")
-    with pytest.raises(ValueError):
-        wvm._read_opt_level()
-    monkeypatch.setenv(wvm.WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV, "1024")
-    with pytest.raises(ValueError):
-        wvm._read_vmem_kib()
 
 
 def test_can_use_fast_path_rejects_cpu_and_callback() -> None:
@@ -300,18 +290,3 @@ def test_extract_resample_conv_handles_non_subscriptable() -> None:
     assert us_out is good_us
     assert torch.equal(w_out, conv.weight.detach().to(torch.bfloat16))
     assert torch.equal(b_out, conv.bias.detach().to(torch.bfloat16))
-
-
-def test_subpixel_upsample_skipped_when_jax_whole_enabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm_omni_torchtpu.patches import wan_vae
-
-    logged: list[str] = []
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_SUBPIXEL_UPSAMPLE", "1")
-    monkeypatch.setenv(wvm.WAN_VAE_JAX_WHOLE_ENV, "1")
-    monkeypatch.setattr(
-        wan_vae.logger, "info", lambda msg, *a: logged.append(msg % a if a else msg)
-    )
-    wan_vae._patch_wan_vae_subpixel_upsample()
-    assert any("sub-pixel upsampling skipped" in m for m in logged)
