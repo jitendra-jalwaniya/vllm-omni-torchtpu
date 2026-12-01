@@ -272,7 +272,9 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
     monkeypatch.setattr(
         rope_mod,
         "_qkv_norm_rope_bhsd_stats_op",
-        lambda _br=384, prescaled=False: fake_stats_ps if prescaled else fake_stats_nops,
+        lambda _br=384, prescaled=False: (
+            fake_stats_ps if prescaled else fake_stats_nops
+        ),
     )
 
     class _FakeAttnLayer:
@@ -302,7 +304,7 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
         dropout=lambda x: x,
     )
 
-    # Without ring stats (BSHD fallback), WAN_PRESCALE_QK must leave Q unscaled and flag False.
+    # Without ring stats (BSHD fallback), WAN_PRESCALE_QK leaves Q unscaled & False.
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_PRESCALE_QK", "1")
     monkeypatch.delenv("VLLM_OMNI_TPU_WAN_QKNORM_BHSD", raising=False)
     monkeypatch.delenv("VLLM_OMNI_TPU_WAN_QKV_BHSD", raising=False)

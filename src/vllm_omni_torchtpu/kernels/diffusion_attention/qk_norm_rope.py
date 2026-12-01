@@ -443,7 +443,7 @@ def qkv_norm_rope_bhsd_with_stats(
     vmem_limit_bytes: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Fused head-major QKV RMSNorm + RoPE + packed ``f32[B, H, 2*D]`` 1-pass ring stats.
+    """Fused head-major QKV RMSNorm + RoPE + packed ``f32[B, H, 2*D]`` stats.
 
     ``valid_local_len`` is an ``int32[1]`` (or scalar) runtime tensor giving the
     number of valid local tokens ``in [0, S_local]`` on this rank, loaded via
