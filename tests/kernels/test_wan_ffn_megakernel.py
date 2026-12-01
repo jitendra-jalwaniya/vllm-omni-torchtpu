@@ -209,8 +209,6 @@ def _small_cfg(
     *,
     bk_up: int = 128,
     bk_dn: int = 128,
-    gelu_impl: str = "tanh",
-    hybrid_xla_up: bool = False,
 ) -> ffn_nouter_v2.FfnNOuterV2Config:
     return ffn_nouter_v2.FfnNOuterV2Config(
         bm_up=256,
@@ -220,11 +218,11 @@ def _small_cfg(
         bm_dn=256,
         bn_dn=256,
         bk_dn=bk_dn,
-        w_buf_dn=1,
-        ep_rows_up=32,
+        ep_rows_up=64,
         ep_rows_dn=64,
-        gelu_impl=gelu_impl,
-        hybrid_xla_up=hybrid_xla_up,
+        sub_m_dn=256,
+        sub_n_dn=256,
+        sub_n_up=256,
     )
 
 
@@ -248,117 +246,10 @@ def _tiled_dot_f32(a: jax.Array, w_kn: jax.Array, bk: int) -> jax.Array:
     return acc
 
 
-@pytest.mark.usefixtures("_pin_jax_cpu")
-@pytest.mark.parametrize("chunk_packed", [False, True])
-@pytest.mark.parametrize("batch", [1, 2])
-def test_wan_ffn_dn_v2_bf16_and_f32_gate_bit_exact(chunk_packed: bool, batch: int):
-    rng = np.random.default_rng(42)
-    seq_len, dim, ffn_dim = 256, 256, 256
-    cfg = _small_cfg(bk_dn=128)
-
-    g = _bf16_jax(rng, (batch, seq_len, ffn_dim), scale=1.5)
-    x_res = _bf16_jax(rng, (batch, seq_len, dim), scale=3.0)
-    w_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
-    b_dn = _bf16_jax(rng, (dim,), scale=0.3)
-    w_kn = wan_kn_tile_pack.pack_kn(w_nk)
-    w_in = (
-        wan_kn_tile_pack.pack_kn_chunks(w_nk, cfg.bn_dn, chunk_axis="n")
-        if chunk_packed
-        else w_kn
-    )
-
-    acc_f32 = _tiled_dot_f32(g, w_kn, cfg.bk_dn)
-    lin_bf16 = acc_f32.astype(jnp.bfloat16) + b_dn[None, None, :]
-
-    # Case 1: BF16 gate (matches native TorchTPU graph: bf16 mul -> bf16 add).
-    gate_bf16 = _bf16_jax(rng, (batch, 1, dim), scale=0.7)
-    ref_bf16 = x_res + lin_bf16 * gate_bf16
-    ref_wrong_f32 = (
-        x_res.astype(jnp.float32)
-        + lin_bf16.astype(jnp.float32) * gate_bf16.astype(jnp.float32)
-    ).astype(jnp.bfloat16)
-    # Sanity check: this input distinguishes BF16 gate rounding from FP32 rounding!
-    assert not bool(jnp.array_equal(ref_bf16, ref_wrong_f32))
-
-    out_bf16 = ffn_nouter_v2.wan_ffn_dn_v2(
-        g, x_res, gate_bf16, w_in, b_dn, cfg=cfg, interpret=True
-    )
-    assert out_bf16.dtype == jnp.bfloat16
-    assert bool(jnp.array_equal(out_bf16, ref_bf16))
-
-    # Case 2: FP32 gate (matches PyTorch FP32 promotion: f32 mul -> f32 add -> bf16).
-    # Compare against a single jitted reference so both experience the exact same
-    # XLA:CPU BFloat16Normalization pass on convert_f32(add_bf16(acc_bf16, b_bf16));
-    # also check b=0 eagerly and verify exact kernel jaxpr dtypes in the test below.
-    gate_f32 = jnp.asarray(
-        rng.standard_normal((batch, 1, dim), dtype=np.float32) * 0.7,
-        dtype=jnp.float32,
-    )
-
-    @jax.jit
-    def _jit_ref_f32(a, x, gt, w, b):
-        acc = _tiled_dot_f32(a, w, cfg.bk_dn)
-        lin = acc.astype(jnp.bfloat16) + b[None, None, :]
-        return (x.astype(jnp.float32) + lin.astype(jnp.float32) * gt).astype(
-            jnp.bfloat16
-        )
-
-    out_f32 = ffn_nouter_v2.wan_ffn_dn_v2(
-        g, x_res, gate_f32, w_in, b_dn, cfg=cfg, interpret=True
-    )
-    assert out_f32.dtype == jnp.bfloat16
-    assert bool(jnp.array_equal(out_f32, _jit_ref_f32(g, x_res, gate_f32, w_kn, b_dn)))
-
-    # With g=0 (full FP32 gate precision check against eager reference).
-    out_g0 = ffn_nouter_v2.wan_ffn_dn_v2(
-        jnp.zeros_like(g), x_res, gate_f32, w_in, b_dn, cfg=cfg, interpret=True
-    )
-    ref_g0 = (
-        x_res.astype(jnp.float32) + b_dn[None, None, :].astype(jnp.float32) * gate_f32
-    ).astype(jnp.bfloat16)
-    assert bool(jnp.array_equal(out_g0, ref_g0))
-
-
-def test_wan_ffn_dn_v2_jaxpr_epilogue_dtypes():
-    """Verify Pallas body IR emits bf16 vs f32 mul/add per gate dtype."""
-    cfg = _small_cfg(bk_dn=128)
-    g = jnp.zeros((1, 256, 256), dtype=jnp.bfloat16)
-    x = jnp.zeros((1, 256, 256), dtype=jnp.bfloat16)
-    w = jnp.zeros((256, 256), dtype=jnp.bfloat16)
-    b = jnp.zeros((256,), dtype=jnp.bfloat16)
-
-    def _body_dtypes(gate_dtype: Any) -> tuple[list[Any], list[Any]]:
-        gate = jnp.zeros((1, 1, 256), dtype=gate_dtype)
-        jp = jax.make_jaxpr(
-            lambda a, xr, gt, wt, bs: ffn_nouter_v2.wan_ffn_dn_v2(
-                a, xr, gt, wt, bs, cfg=cfg, interpret=True
-            )
-        )(g, x, gate, w, b)
-        jit_jp = jp.jaxpr.eqns[0].params["jaxpr"].jaxpr
-        pallas_eqn = next(e for e in jit_jp.eqns if e.primitive.name == "pallas_call")
-        eqns = pallas_eqn.params["jaxpr"].eqns
-        muls = [e.outvars[0].aval.dtype for e in eqns if e.primitive.name == "mul"]
-        adds = [e.outvars[0].aval.dtype for e in eqns if e.primitive.name == "add"]
-        return muls, adds
-
-    bf16_dt = jnp.dtype(jnp.bfloat16)
-    f32_dt = jnp.dtype(jnp.float32)
-
-    muls_bf16, adds_bf16 = _body_dtypes(jnp.bfloat16)
-    assert muls_bf16 == [bf16_dt] * 4
-    # 1 FP32 K-loop accumulate + 4 x (BF16 bias add, BF16 residual add).
-    assert adds_bf16 == [f32_dt] + [bf16_dt, bf16_dt] * 4
-
-    muls_f32, adds_f32 = _body_dtypes(jnp.float32)
-    assert muls_f32 == [f32_dt] * 4
-    # 1 FP32 K-loop accumulate + 4 x (BF16 bias add, FP32 residual add).
-    assert adds_f32 == [f32_dt] + [bf16_dt, f32_dt] * 4
-
-
 def test_wan_ffn_nouter_v2_end_to_end_interpret():
     rng = np.random.default_rng(7)
     seq_len, dim, ffn_dim = 256, 256, 256
-    cfg = _small_cfg(bk_up=128, bk_dn=128, hybrid_xla_up=True)
+    cfg = _small_cfg(bk_up=128, bk_dn=128)
 
     x = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
     scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
@@ -369,8 +260,8 @@ def test_wan_ffn_nouter_v2_end_to_end_interpret():
     wd_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
     bd = _bf16_jax(rng, (dim,), scale=0.1)
 
-    wu_in = wan_kn_tile_pack.pack_kn(wu_nk)
-    wd_in = wan_kn_tile_pack.pack_kn_chunks(wd_nk, cfg.bn_dn, chunk_axis="n")
+    wu_in = wan_kn_tile_pack.pack_kn_chunks(wu_nk, cfg.bn_up, chunk_axis="n")
+    wd_in = wan_kn_tile_pack.pack_kn_subchunks(wd_nk, cfg.bn_dn, cfg.sub_n_dn)
 
     out = ffn_nouter_v2.wan_ffn_nouter_v2(
         x, scale, shift, gate, wu_in, bu, wd_in, bd, eps=1e-6, cfg=cfg, interpret=True
@@ -391,7 +282,7 @@ def test_wan_ffn_nouter_v2_end_to_end_interpret():
         wu_nk.astype(jnp.float32),
         precision=lax.Precision.HIGHEST,
     ) + bu.astype(jnp.float32)
-    gf = ffn_nouter_v2.exact_gelu_f32(h, "tanh")
+    gf = ffn_nouter_v2.exact_gelu_f32(h)
     o = jnp.einsum(
         "bsk,nk->bsn",
         gf,
@@ -411,8 +302,7 @@ def test_wan_ffn_nouter_v2_end_to_end_interpret():
     assert cos > 0.99995
 
 
-@pytest.mark.parametrize("impl", ["tanh", "logistic"])
-def test_exact_gelu_f32_edge_cases(impl: str):
+def test_exact_gelu_f32_edge_cases():
     xs = jnp.asarray(
         [
             -1e4,
@@ -432,9 +322,13 @@ def test_exact_gelu_f32_edge_cases(impl: str):
         ],
         dtype=jnp.float32,
     )
-    y = ffn_nouter_v2.exact_gelu_f32(xs, impl)
+    y = ffn_nouter_v2.exact_gelu_f32(xs)
     assert bool(jnp.all(jnp.isfinite(y)))
-    ref = ffn_nouter_v2.exact_gelu_f32(xs, "tanh")
+    u = xs * (
+        jnp.float32(ffn_nouter_v2._GELU_SQRT_2_OVER_PI)
+        + jnp.float32(ffn_nouter_v2._GELU_SQRT_2_OVER_PI_X_C) * (xs * xs)
+    )
+    ref = jnp.float32(0.5) * xs * (jnp.float32(1.0) + lax.tanh(u))
     np.testing.assert_allclose(np.asarray(y), np.asarray(ref), rtol=1e-6, atol=1e-6)
     assert float(y[0]) == 0.0
     assert float(y[-1]) == 1e4
@@ -447,22 +341,32 @@ def test_check_cfg_rejects_bad_values():
             256,
             256,
             ffn_nouter_v2.FfnNOuterV2Config(
-                bm_up=256, bn_up=256, bk_up=128, bm_dn=512, bn_dn=256, bk_dn=128
+                bm_up=256,
+                bn_up=256,
+                bk_up=128,
+                sub_n_up=256,
+                bm_dn=512,
+                bn_dn=256,
+                bk_dn=128,
+                sub_m_dn=256,
+                sub_n_dn=256,
             ),
         )
-    with pytest.raises(ValueError, match="gelu_impl"):
-        ffn_nouter_v2._check_cfg(256, 256, 256, _small_cfg(gelu_impl="approx"))
     with pytest.raises(ValueError, match="sub_m_dn"):
         ffn_nouter_v2._check_cfg(
             256,
             256,
             256,
             ffn_nouter_v2.FfnNOuterV2Config(
+                bm_up=256,
+                bn_up=256,
+                bk_up=128,
+                sub_n_up=256,
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
                 sub_m_dn=512,
-                hybrid_xla_up=True,
+                sub_n_dn=256,
             ),
         )
     with pytest.raises(ValueError, match="sub_n_dn"):
@@ -471,28 +375,17 @@ def test_check_cfg_rejects_bad_values():
             256,
             256,
             ffn_nouter_v2.FfnNOuterV2Config(
+                bm_up=256,
+                bn_up=256,
+                bk_up=128,
+                sub_n_up=256,
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
+                sub_m_dn=256,
                 sub_n_dn=128,
-                hybrid_xla_up=True,
             ),
         )
-    # hybrid_xla_up=True must skip up-kernel divisibility checks (e.g. dummy S=256).
-    ffn_nouter_v2._check_cfg(
-        256,
-        256,
-        256,
-        ffn_nouter_v2.FfnNOuterV2Config(
-            bm_up=512,
-            bn_up=1536,
-            bk_up=1024,
-            bm_dn=256,
-            bn_dn=256,
-            bk_dn=128,
-            hybrid_xla_up=True,
-        ),
-    )
 
 
 @pytest.mark.usefixtures("_pin_jax_cpu")
@@ -505,15 +398,16 @@ def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any):
     bm_dn, bn_dn, sub_n = 256, 512, 256
     seq_len, dim, ffn_dim = n_m * bm_dn, 1024, 256
     cfg = ffn_nouter_v2.FfnNOuterV2Config(
+        bm_up=256,
+        bn_up=256,
+        bk_up=128,
+        sub_n_up=256,
         bm_dn=bm_dn,
         bn_dn=bn_dn,
         bk_dn=128,
         sub_m_dn=256,
         sub_n_dn=sub_n,
-        prefetch_w_dn=True,
         ep_rows_dn=64,
-        lp_scheduler=False,
-        hybrid_xla_up=True,
     )
     g = _bf16_jax(rng, (1, seq_len, ffn_dim), scale=1.5)
     x_res = _bf16_jax(rng, (1, seq_len, dim), scale=3.0)
@@ -550,13 +444,15 @@ def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any):
 
 def test_wan_ffn_dn_v2_prefetch_rejects_bad_weight_shape():
     cfg = ffn_nouter_v2.FfnNOuterV2Config(
+        bm_up=256,
+        bn_up=256,
+        bk_up=128,
+        sub_n_up=256,
         bm_dn=256,
         bn_dn=512,
         bk_dn=128,
         sub_m_dn=256,
         sub_n_dn=256,
-        prefetch_w_dn=True,
-        hybrid_xla_up=True,
     )
     g = jnp.zeros((1, 256, 256), dtype=jnp.bfloat16)
     x = jnp.zeros((1, 256, 512), dtype=jnp.bfloat16)
@@ -585,89 +481,10 @@ def test_wan_ffn_dn_v2_prefetch_rejects_bad_weight_shape():
 
 
 @pytest.mark.usefixtures("_pin_jax_cpu")
-def test_wan_ffn_dn_v2_sub512_tiling_bit_exact():
-    rng = np.random.default_rng(17)
-    seq_len, dim, ffn_dim = 512, 512, 256
-    cfg = ffn_nouter_v2.FfnNOuterV2Config(
-        bm_dn=512,
-        bn_dn=512,
-        bk_dn=128,
-        sub_m_dn=512,
-        sub_n_dn=512,
-        prefetch_w_dn=False,
-        lp_scheduler=False,
-        hybrid_xla_up=True,
-    )
-    g = _bf16_jax(rng, (1, seq_len, ffn_dim), scale=1.2)
-    x_res = _bf16_jax(rng, (1, seq_len, dim), scale=2.0)
-    w_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
-    b_dn = _bf16_jax(rng, (dim,), scale=0.2)
-    gate = _bf16_jax(rng, (1, 1, dim), scale=0.6)
-    w_kn = wan_kn_tile_pack.pack_kn(w_nk)
-    w_ck = wan_kn_tile_pack.pack_kn_chunks(w_nk, cfg.bn_dn, chunk_axis="n")
-    out = ffn_nouter_v2.wan_ffn_dn_v2(
-        g, x_res, gate, w_ck, b_dn, cfg=cfg, interpret=True
-    )
-    lin = _tiled_dot_f32(g, w_kn, cfg.bk_dn).astype(jnp.bfloat16) + b_dn[None, None, :]
-    assert bool(jnp.array_equal(out, x_res + lin * gate))
-
-
-def test_nouter_cfg_smart_defaults(monkeypatch: pytest.MonkeyPatch):
-    mod = _import_wan_ffn_megakernel()
-    for suffix in ("BM_DN", "BN_DN", "SUB_M_DN", "SUB_N_DN", "PREFETCH_W_DN", "LP"):
-        monkeypatch.delenv(f"VLLM_OMNI_TPU_WAN_MK_FFN_{suffix}", raising=False)
-
-    cfg = mod._nouter_cfg(hybrid_xla_up=True)
-    assert (cfg.bm_dn, cfg.bn_dn, cfg.sub_m_dn, cfg.sub_n_dn) == (512, 1024, 512, 512)
-    assert cfg.prefetch_w_dn is True
-    assert cfg.lp_scheduler is False
-
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_PREFETCH_W_DN", "0")
-    cfg_nopf = mod._nouter_cfg(hybrid_xla_up=True)
-    assert (cfg_nopf.sub_m_dn, cfg_nopf.sub_n_dn) == (512, 512)
-    assert cfg_nopf.prefetch_w_dn is False
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_PREFETCH_W_DN")
-
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_SUB_N_DN", "256")
-    cfg_s256 = mod._nouter_cfg(hybrid_xla_up=True)
-    assert cfg_s256.prefetch_w_dn is False
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_SUB_N_DN")
-
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_BM_DN", "256")
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_BN_DN", "1280")
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_LP", "1")
-    cfg_256 = mod._nouter_cfg(hybrid_xla_up=True)
-    assert (cfg_256.sub_m_dn, cfg_256.sub_n_dn) == (256, 256)
-    assert cfg_256.prefetch_w_dn is False
-    assert cfg_256.lp_scheduler is True
-
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_BM_DN")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_BN_DN")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_LP")
-    cfg_mo = mod._nouter_cfg(hybrid_xla_up=False, fuse_norm=True)
-    assert cfg_mo.fuse_norm is True
-    assert cfg_mo.hybrid_xla_up is False
-    assert cfg_mo.sub_n_up == 512
-    assert cfg_mo.norm_rows == 16
-    assert cfg_mo.ep_rows_up == 64
-    assert cfg_mo.gelu_impl == "logistic"
-    assert cfg_mo.f32_bias_up is True
-    assert cfg_mo.snake_up is True
-    assert cfg_mo.one_pass_norm is False
-    assert cfg_mo.prefetch_w_dn is True
-    assert cfg_mo.lp_scheduler is False
-
-
-@pytest.mark.usefixtures("_pin_jax_cpu")
-@pytest.mark.parametrize("one_pass_norm", [False, True])
-@pytest.mark.parametrize("snake_up", [False, True])
-@pytest.mark.parametrize("f32_bias_up", [False, True])
-def test_wan_ffn_up_v2_mouter_fused_norm_exact(
-    one_pass_norm: bool, snake_up: bool, f32_bias_up: bool
-):
+def test_wan_ffn_up_v2_mouter_fused_norm_exact():
     from jax.experimental.pallas import tpu as pltpu
 
-    rng = np.random.default_rng(77 + int(snake_up) + 2 * int(f32_bias_up))
+    rng = np.random.default_rng(80)
     seq_len, dim, ffn_dim = 768, 256, 512  # n_m=3, n_c=2 (tests even & odd snake)
     cfg = ffn_nouter_v2.FfnNOuterV2Config(
         bm_up=256,
@@ -677,15 +494,10 @@ def test_wan_ffn_up_v2_mouter_fused_norm_exact(
         bn_dn=256,
         bk_dn=128,
         ep_rows_up=64,
-        gelu_impl="logistic",
-        fuse_norm=True,
+        sub_m_dn=256,
+        sub_n_dn=256,
         sub_n_up=256,
         norm_rows=16,
-        snake_up=snake_up,
-        f32_bias_up=f32_bias_up,
-        one_pass_norm=one_pass_norm,
-        lp_scheduler=False,
-        hybrid_xla_up=False,
     )
     x = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
     scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
@@ -722,12 +534,8 @@ def test_wan_ffn_up_v2_mouter_fused_norm_exact(
             + sh.astype(jnp.float32)
         ).astype(jnp.bfloat16)
         acc = _tiled_dot_f32(xn, w, cfg.bk_up)
-        h = (
-            acc + b.astype(jnp.float32)
-            if f32_bias_up
-            else (acc.astype(jnp.bfloat16) + b).astype(jnp.float32)
-        )
-        return ffn_nouter_v2.exact_gelu_f32(h, "logistic").astype(jnp.bfloat16)
+        h = acc + b.astype(jnp.float32)
+        return ffn_nouter_v2.exact_gelu_f32(h).astype(jnp.bfloat16)
 
     ref = _jit_ref(x, scale, shift, wu_kn, bu)
     # 8-row vs full-S CPU sum reduction can flip ~5-130 / 393k BF16 rounding ties.
@@ -740,15 +548,6 @@ def test_wan_ffn_up_v2_mouter_fused_norm_exact(
     )
     assert cos > 0.99999999
 
-    if snake_up:
-        cfg_nosnake = ffn_nouter_v2.FfnNOuterV2Config(
-            **{**cfg.__dict__, "snake_up": False}
-        )
-        out_ns = ffn_nouter_v2.wan_ffn_up_v2(
-            x, scale, shift, wu_ck, bu, eps=1e-6, cfg=cfg_nosnake, interpret=True
-        )
-        assert bool(jnp.array_equal(out, out_ns))
-
 
 def test_check_cfg_fuse_norm_validation():
     with pytest.raises(ValueError, match="norm_rows"):
@@ -760,10 +559,12 @@ def test_check_cfg_fuse_norm_validation():
                 bm_up=256,
                 bn_up=256,
                 bk_up=128,
+                sub_n_up=256,
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
-                fuse_norm=True,
+                sub_m_dn=256,
+                sub_n_dn=256,
                 norm_rows=12,
             ),
         )
@@ -779,7 +580,8 @@ def test_check_cfg_fuse_norm_validation():
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
-                fuse_norm=True,
+                sub_m_dn=256,
+                sub_n_dn=256,
                 sub_n_up=512,
             ),
         )
