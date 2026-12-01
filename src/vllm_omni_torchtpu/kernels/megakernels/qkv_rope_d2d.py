@@ -387,7 +387,7 @@ def _log_mk_qkv_bypass(reason: str) -> bool:
     global _LOGGED_MK_QKV_BYPASS
     if not _LOGGED_MK_QKV_BYPASS:
         _LOGGED_MK_QKV_BYPASS = True
-        _logger.warning("Track C wan_mk_qkv bypassed: %s", reason)
+        _logger.warning("wan_mk_qkv bypassed: %s", reason)
     return False
 
 
@@ -543,7 +543,7 @@ def wan_self_attention_mk_qkv(
     if not _LOGGED_MK_QKV_ACTIVE:
         _LOGGED_MK_QKV_ACTIVE = True
         _logger.info(
-            "Track C wan_self_attention_mk_qkv ACTIVE: shape=%s layout=%s "
+            "wan_self_attention_mk_qkv ACTIVE: shape=%s layout=%s "
             "weights_kn=%s block_rows=%s m_sub=%s",
             tuple(hidden_states.shape),
             layout,
