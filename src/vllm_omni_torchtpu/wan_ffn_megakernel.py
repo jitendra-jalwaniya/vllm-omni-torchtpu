@@ -62,11 +62,6 @@ def _nouter_cfg() -> Any:
     default_sub_n = 512 if bn_dn % 512 == 0 else 256
     sub_m_dn = _env_int(WAN_MK_FFN_ENV, "SUB_M_DN", default_sub_m)
     sub_n_dn = _env_int(WAN_MK_FFN_ENV, "SUB_N_DN", default_sub_n)
-    default_pf = (
-        1
-        if (bm_dn == 512 and bn_dn == 1024 and sub_m_dn == 512 and sub_n_dn == 512)
-        else 0
-    )
     return FfnNOuterV2Config(
         bm_up=_env_int(WAN_MK_FFN_ENV, "BM_UP", 512),
         bn_up=bn_up,
@@ -75,12 +70,10 @@ def _nouter_cfg() -> Any:
         bm_dn=bm_dn,
         bn_dn=bn_dn,
         bk_dn=_env_int(WAN_MK_FFN_ENV, "BK_DN", 1536),
-        w_buf_dn=_env_int(WAN_MK_FFN_ENV, "WBUF_DN", 1),
         ep_rows_up=_env_int(WAN_MK_FFN_ENV, "EP_UP", 64),
         ep_rows_dn=_env_int(WAN_MK_FFN_ENV, "EP_DN", 64),
         sub_m_dn=sub_m_dn,
         sub_n_dn=sub_n_dn,
-        prefetch_w_dn=_env_int(WAN_MK_FFN_ENV, "PREFETCH_W_DN", default_pf) == 1,
         vmem_limit_bytes=_env_int(WAN_MK_FFN_ENV, "VMEM_MIB", 59) * 1024 * 1024,
         lp_scheduler=_env_int(WAN_MK_FFN_ENV, "LP", 0) == 1,
         gelu_impl=os.environ.get(f"{WAN_MK_FFN_ENV}_GELU", "logistic").strip(),
@@ -155,14 +148,9 @@ def _install_ffn(
         w_up = wan_kn_tile_pack.packed_weight(
             up, cfg.bn_up, chunk_axis="n", replace=replace_weights
         )
-        if cfg.prefetch_w_dn:
-            w_dn = wan_kn_tile_pack.packed_weight_subchunks(
-                dn, cfg.bn_dn, cfg.sub_n_dn, replace=replace_weights
-            )
-        else:
-            w_dn = wan_kn_tile_pack.packed_weight(
-                dn, cfg.bn_dn, chunk_axis="n", replace=replace_weights
-            )
+        w_dn = wan_kn_tile_pack.packed_weight_subchunks(
+            dn, cfg.bn_dn, cfg.sub_n_dn, replace=replace_weights
+        )
         op = wan_ffn_nouter_v2_op(cfg, chunk_packed=True)
         return op(x, scale, shift, gate, w_up, up.bias, w_dn, dn.bias, eps)
 
