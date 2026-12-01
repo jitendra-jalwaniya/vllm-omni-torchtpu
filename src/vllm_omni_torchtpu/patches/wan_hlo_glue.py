@@ -13,14 +13,10 @@
 # limitations under the License.
 """Opt-in Wan2.2 DiT HLO glue eliminations.
 
-Enabled via ``VLLM_OMNI_TPU_WAN_HLO_GLUE=1`` (default OFF) or individual flags:
-
-``VLLM_OMNI_TPU_WAN_PATCH_EMBED_OPT`` (default follows ``WAN_HLO_GLUE``):
-   Defers ``WanTransformer3DModel.patch_embedding`` (``kt=1``, zero temporal
-   padding/dilation, ``stride == (1, kh, pw)``) to ``SequenceParallelSplitHook``
-   so each SP rank runs ``Conv3d`` only on the latent frames overlapping its
-   ``[g_start, g_end)`` shard (~5-6 frames instead of all 21 on Wan2.2 720p),
-   eliminating full-volume SparseCore reformatting while remaining 0-ULP bit-exact.
+Enabled via ``VLLM_OMNI_TPU_WAN_HLO_GLUE=1`` (SP frame-sliced
+``patch_embedding``, contiguous shard output, packed ring stats all-reduce)
+and ``VLLM_OMNI_TPU_WAN_E2_GAPS_OPT=1`` (persistent RoPE cache and pre-block
+flush); both default OFF.
 """
 
 from __future__ import annotations
@@ -39,13 +35,7 @@ from vllm_torchtpu.utils import synchronize_tensors
 logger = init_logger(__name__)
 
 WAN_HLO_GLUE_ENV = "VLLM_OMNI_TPU_WAN_HLO_GLUE"
-WAN_PATCH_EMBED_OPT_ENV = "VLLM_OMNI_TPU_WAN_PATCH_EMBED_OPT"
-WAN_LANE_PAD_CONTIGUOUS_ENV = "VLLM_OMNI_TPU_WAN_LANE_PAD_CONTIGUOUS"
-WAN_CROSS_ATTN_F32_SCALARS_ENV = "VLLM_OMNI_TPU_WAN_CROSS_ATTN_F32_SCALARS"
-WAN_RING_PACKED_STATS_AR_ENV = "VLLM_OMNI_TPU_RING_PACKED_STATS_AR"
 WAN_E2_GAPS_OPT_ENV = "VLLM_OMNI_TPU_WAN_E2_GAPS_OPT"
-WAN_ROPE_CACHE_FIX_ENV = "VLLM_OMNI_TPU_WAN_ROPE_CACHE_FIX"
-WAN_PREBLOCK_FLUSH_ENV = "VLLM_OMNI_TPU_WAN_PREBLOCK_FLUSH"
 
 _PATCHED = "_tpu_wan_hlo_glue_patched"
 _SP_SHARD_PATCHED = "_tpu_wan_hlo_glue_sp_shard_patched"
@@ -58,27 +48,6 @@ def _e2_gaps_opt_enabled() -> bool:
     if raw is None or raw.strip() == "":
         return False
     return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
-def wan_rope_cache_fix_mode() -> str:
-    raw = os.environ.get(WAN_ROPE_CACHE_FIX_ENV)
-    if raw is None or raw.strip() == "":
-        return "persistent" if _e2_gaps_opt_enabled() else ""
-    val = raw.strip().lower()
-    if val in ("0", "false", "no", "off"):
-        return ""
-    if val in ("persistent", "persist"):
-        return "persistent"
-    if val in ("1", "true", "yes", "on", "request"):
-        return "request"
-    return ""
-
-
-def wan_preblock_flush_enabled() -> bool:
-    raw = os.environ.get(WAN_PREBLOCK_FLUSH_ENV)
-    if raw is not None and raw.strip() != "":
-        return raw.strip().lower() not in ("0", "false", "no", "off")
-    return _e2_gaps_opt_enabled()
 
 
 @dataclasses.dataclass(slots=True)
@@ -113,32 +82,15 @@ def wan_hlo_glue_enabled() -> bool:
     return _env_enabled(WAN_HLO_GLUE_ENV, False)
 
 
-def wan_patch_embed_opt_enabled() -> bool:
-    return _env_enabled(WAN_PATCH_EMBED_OPT_ENV, wan_hlo_glue_enabled())
-
-
-def wan_lane_pad_contiguous_enabled() -> bool:
-    return _env_enabled(WAN_LANE_PAD_CONTIGUOUS_ENV, wan_hlo_glue_enabled())
-
-
-def wan_cross_attn_f32_scalars_enabled() -> bool:
-    return _env_enabled(WAN_CROSS_ATTN_F32_SCALARS_ENV, wan_hlo_glue_enabled())
-
-
-def wan_ring_packed_stats_ar_enabled() -> bool:
-    return _env_enabled(WAN_RING_PACKED_STATS_AR_ENV, wan_hlo_glue_enabled())
-
-
-def _clear_hlo_glue_caches(model: Any, *, preserve_rope: bool = False) -> None:
+def _clear_hlo_glue_caches(model: Any) -> None:
     if model is None:
         return
-    if not preserve_rope:
-        if hasattr(model, _ROPE_FIX_META_ATTR):
-            setattr(model, _ROPE_FIX_META_ATTR, None)
-        if getattr(model, "_cached_rope_resolution", None) is not None:
-            model._cached_rope_resolution = None
-        if getattr(model, "_cached_rope_emb", None) is not None:
-            model._cached_rope_emb = None
+    if hasattr(model, _ROPE_FIX_META_ATTR):
+        setattr(model, _ROPE_FIX_META_ATTR, None)
+    if getattr(model, "_cached_rope_resolution", None) is not None:
+        model._cached_rope_resolution = None
+    if getattr(model, "_cached_rope_emb", None) is not None:
+        model._cached_rope_emb = None
 
 
 def _is_patch_conv3d(conv: Any) -> bool:
@@ -319,7 +271,7 @@ def _patch_sp_split_hook() -> None:
                     # clone so LazyTensor/XLA receives a zero-offset standalone
                     # buffer instead of a sliced multi-frame backing tensor.
                     sh = sh.clone(memory_format=torch.contiguous_format)
-            return sh.contiguous() if wan_lane_pad_contiguous_enabled() else sh
+            return sh.contiguous() if wan_hlo_glue_enabled() else sh
         return orig_shard(self, x, dim, shard_group)
 
     setattr(_hlo_glue_shard_with_auto_pad, _SP_SHARD_PATCHED, True)
@@ -399,7 +351,7 @@ def _maybe_wrap_preblock_flush(model: Any) -> None:
         return
 
     def _preblock_flush_hook(_mod: Any, hook_args: tuple[Any, ...]) -> None:
-        if not wan_preblock_flush_enabled() or torch.compiler.is_compiling():
+        if not _e2_gaps_opt_enabled() or torch.compiler.is_compiling():
             return
         to_sync = [
             t
@@ -415,13 +367,11 @@ def _maybe_wrap_preblock_flush(model: Any) -> None:
 
 def patch_wan_hlo_glue() -> None:
     """Install opt-in Wan2.2 DiT HLO glue cleanups and SP-local slicing."""
-    use_patch_embed = wan_patch_embed_opt_enabled()
-    rope_fix_mode = wan_rope_cache_fix_mode()
-    use_preblock_flush = wan_preblock_flush_enabled()
-    if not (use_patch_embed or rope_fix_mode or use_preblock_flush):
+    use_patch_embed = wan_hlo_glue_enabled()
+    use_e2_gaps = _e2_gaps_opt_enabled()
+    if not (use_patch_embed or use_e2_gaps):
         return
 
-    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
         WanTransformer3DModel,
     )
@@ -438,8 +388,7 @@ def patch_wan_hlo_glue() -> None:
             defer = False
             rope_meta: tuple[Any, ...] | None = None
             rope_hit = False
-            active_rope_mode = wan_rope_cache_fix_mode()
-            active_preblock_flush = wan_preblock_flush_enabled()
+            active_e2_gaps = _e2_gaps_opt_enabled()
             if (
                 type(self) is WanTransformer3DModel
                 and not self.training
@@ -448,7 +397,7 @@ def patch_wan_hlo_glue() -> None:
                 if use_patch_embed:
                     _maybe_wrap_patch_embedding(self)
                     defer = True
-                if active_rope_mode:
+                if active_e2_gaps:
                     res = _rope_resolution_for_hidden_states(self, hidden_states)
                     if res is not None:
                         rope_meta = (
@@ -464,11 +413,10 @@ def patch_wan_hlo_glue() -> None:
                             getattr(self, "_cached_rope_resolution", None) == res
                             and getattr(self, "_cached_rope_emb", None) is not None
                         )
+                    _maybe_wrap_preblock_flush(self)
                 elif getattr(self, _ROPE_FIX_META_ATTR, None) is not None:
                     self._cached_rope_resolution = None
                     setattr(self, _ROPE_FIX_META_ATTR, None)
-                if active_preblock_flush:
-                    _maybe_wrap_preblock_flush(self)
 
             if not defer:
                 out = orig_model_forward(self, *args, **kwargs)
@@ -511,29 +459,10 @@ def patch_wan_hlo_glue() -> None:
         setattr(_clearing_load_weights, _PATCHED, True)
         WanTransformer3DModel.load_weights = _clearing_load_weights  # type: ignore[method-assign]
 
-    if not getattr(Wan22Pipeline.diffuse, _PATCHED, False):
-        orig_diffuse = Wan22Pipeline.diffuse
-
-        @functools.wraps(orig_diffuse)
-        def _clearing_diffuse(self: Any, *args: Any, **kwargs: Any) -> Any:
-            try:
-                return orig_diffuse(self, *args, **kwargs)
-            finally:
-                preserve_rope = wan_rope_cache_fix_mode() == "persistent"
-                _clear_hlo_glue_caches(
-                    getattr(self, "transformer", None), preserve_rope=preserve_rope
-                )
-                _clear_hlo_glue_caches(
-                    getattr(self, "transformer_2", None), preserve_rope=preserve_rope
-                )
-
-        setattr(_clearing_diffuse, _PATCHED, True)
-        Wan22Pipeline.diffuse = _clearing_diffuse  # type: ignore[method-assign]
-
     logger.info(
         "Applied TPU patch: Wan2.2 HLO glue (patch_embed=%s, "
         "rope_cache_fix=%s, preblock_flush=%s).",
         use_patch_embed,
-        rope_fix_mode or "off",
-        use_preblock_flush,
+        "persistent" if use_e2_gaps else "off",
+        use_e2_gaps,
     )

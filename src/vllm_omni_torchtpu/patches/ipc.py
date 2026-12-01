@@ -60,7 +60,6 @@ _IPC_CPU_PACK_PATCHED = "_tpu_ipc_cpu_pack_patched"
 _IPC_POOLED_UNPACK_PATCHED = "_tpu_ipc_pooled_unpack_patched"
 _IPC_POOLED_UNLINK_PATCHED = "_tpu_ipc_pooled_unlink_patched"
 _IPC_PREPARE_MEDIA_PATCHED = "_tpu_direct_planar_prepare_media_patched"
-_DIRECT_PLANAR_VIDEO_IPC_ENV = "VLLM_OMNI_TPU_DIRECT_PLANAR_VIDEO_IPC"
 _E2_GAPS_OPT_ENV = "VLLM_OMNI_TPU_WAN_E2_GAPS_OPT"
 
 
@@ -74,9 +73,6 @@ _PREPACKED_I32_BY_U8_ID: dict[
 
 
 def _direct_planar_video_ipc_enabled() -> bool:
-    raw = os.environ.get(_DIRECT_PLANAR_VIDEO_IPC_ENV)
-    if raw is not None and raw.strip() != "":
-        return raw.strip().lower() not in ("0", "false", "no", "off")
     master = os.environ.get(_E2_GAPS_OPT_ENV)
     if master is not None and master.strip() != "":
         return master.strip().lower() not in ("0", "false", "no", "off")

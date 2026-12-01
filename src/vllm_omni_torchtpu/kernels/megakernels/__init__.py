@@ -24,10 +24,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock",
         "WAN_MK_CROSS_ATTN_ENV",
     ),
-    "WAN_MK_CROSS_ATTN_LN2_MODE_ENV": (
-        "vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock",
-        "WAN_MK_CROSS_ATTN_LN2_MODE_ENV",
-    ),
     "WAN_MK_CROSS_ATTN_PACK_KN_ENV": (
         "vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock",
         "WAN_MK_CROSS_ATTN_PACK_KN_ENV",

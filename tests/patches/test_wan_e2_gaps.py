@@ -46,17 +46,7 @@ def test_e2_gap_flags_default_off_and_master_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """New flags stay OFF under existing master flags; opt in cleanly."""
-    for env in (
-        wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
-        wan_nondit_dispatch.WAN_UMT5_BIAS_OPT_ENV,
-        wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV,
-        wan_nondit_dispatch.WAN_UMT5_CFG_BRANCH_OPT_ENV,
-        wan_nondit_dispatch.WAN_FLAT_LATENTS_H2D_ENV,
-        wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV,
-        wan_hlo_glue.WAN_PREBLOCK_FLUSH_ENV,
-        ipc_patches._DIRECT_PLANAR_VIDEO_IPC_ENV,
-    ):
-        monkeypatch.delenv(env, raising=False)
+    monkeypatch.delenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, raising=False)
 
     # Existing opt-in master flags MUST NOT auto-enable E2-gaps features.
     monkeypatch.setenv(wan_nondit_dispatch.WAN_NONDIT_OPT_ENV, "1")
@@ -64,47 +54,23 @@ def test_e2_gap_flags_default_off_and_master_override(
     monkeypatch.setenv(ipc_patches._FAST_U8_D2H_ENV, "1")
     monkeypatch.setenv(ipc_patches._ZERO_COPY_SHM_IPC_ENV, "1")
 
-    assert wan_nondit_dispatch._umt5_bias_mode() == ""
     assert not wan_nondit_dispatch._flag_enabled(
-        wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV,
-        default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
+        wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV
     )
-    assert not wan_nondit_dispatch._flag_enabled(
-        wan_nondit_dispatch.WAN_UMT5_CFG_BRANCH_OPT_ENV,
-        default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
-    )
-    assert not wan_nondit_dispatch._flag_enabled(
-        wan_nondit_dispatch.WAN_FLAT_LATENTS_H2D_ENV,
-        default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
-    )
-    assert wan_hlo_glue.wan_rope_cache_fix_mode() == ""
-    assert wan_hlo_glue.wan_preblock_flush_enabled() is False
+    assert wan_hlo_glue._e2_gaps_opt_enabled() is False
     assert ipc_patches._direct_planar_video_ipc_enabled() is False
 
-    # Master flag enables defaults, while individual =0 disables cleanly.
+    # Master flag enables E2-gaps defaults, while =0 disables cleanly.
     monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
-    assert wan_nondit_dispatch._umt5_bias_mode() == "cache"
-    assert wan_nondit_dispatch._flag_enabled(
-        wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV,
-        default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
-    )
-    assert wan_nondit_dispatch._flag_enabled(
-        wan_nondit_dispatch.WAN_UMT5_CFG_BRANCH_OPT_ENV,
-        default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
-    )
-    assert wan_nondit_dispatch._flag_enabled(
-        wan_nondit_dispatch.WAN_FLAT_LATENTS_H2D_ENV,
-        default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
-    )
-    assert wan_hlo_glue.wan_rope_cache_fix_mode() == "persistent"
-    assert wan_hlo_glue.wan_preblock_flush_enabled() is True
+    assert wan_nondit_dispatch._flag_enabled(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV)
+    assert wan_hlo_glue._e2_gaps_opt_enabled() is True
     assert ipc_patches._direct_planar_video_ipc_enabled() is True
 
-    monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_BIAS_OPT_ENV, "onehot")
-    monkeypatch.setenv(wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV, "0")
-    monkeypatch.setenv(ipc_patches._DIRECT_PLANAR_VIDEO_IPC_ENV, "0")
-    assert wan_nondit_dispatch._umt5_bias_mode() == "onehot"
-    assert wan_hlo_glue.wan_rope_cache_fix_mode() == ""
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "0")
+    assert not wan_nondit_dispatch._flag_enabled(
+        wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV
+    )
+    assert wan_hlo_glue._e2_gaps_opt_enabled() is False
     assert ipc_patches._direct_planar_video_ipc_enabled() is False
 
 
@@ -124,27 +90,24 @@ def _make_umt5_attn(
     return attn
 
 
-@pytest.mark.parametrize("mode", ["cache", "onehot"])
 @pytest.mark.parametrize("is_decoder", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_umt5_bias_opt_bit_exact_and_invalidation(
     monkeypatch: pytest.MonkeyPatch,
-    mode: str,
     is_decoder: bool,
     dtype: torch.dtype,
 ) -> None:
-    """UMT5 relative position bias optimization matches 0-ULP and invalidates."""
+    """UMT5 relative position bias optimization matches 0-ULP and reuses onehot."""
     attn = _make_umt5_attn(is_decoder=is_decoder, dtype=dtype)
     with torch.no_grad():
         ref_sq = UMT5Attention.compute_bias(attn, 16, 16)
         ref_rect = UMT5Attention.compute_bias(attn, 9, 13, past_seen_tokens=3)
 
-    monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_BIAS_OPT_ENV, mode)
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
     assert wan_nondit_dispatch._patch_umt5_bias_opt() is True
 
     with torch.no_grad():
         got1 = attn.compute_bias(16, 16)
-        got2 = attn.compute_bias(16, 16)
         got_rect = attn.compute_bias(9, 13, past_seen_tokens=3)
 
     if dtype == torch.bfloat16:
@@ -154,33 +117,18 @@ def test_umt5_bias_opt_bit_exact_and_invalidation(
         assert torch.equal(got1, ref_sq)
         assert torch.equal(got_rect, ref_rect)
 
-    if mode == "cache":
-        assert got2 is got1
-        # Weight mutation bumps _version and must invalidate cached bias.
-        with torch.no_grad():
-            attn.relative_attention_bias.weight.add_(0.25)
-        ref_updated = (
-            UMT5Attention.compute_bias.__wrapped__(attn, 16, 16)
-            if hasattr(UMT5Attention.compute_bias, "__wrapped__")
-            else None
-        )
-        got_updated = attn.compute_bias(16, 16)
-        assert got_updated is not got1
-        assert not torch.equal(got_updated, got1)
-        if ref_updated is not None:
-            assert torch.equal(got_updated, ref_updated)
+    # Cross-layer sharing: a second layer reuses cached one_hot_T entry, and
+    # disabling WAN_E2_GAPS_OPT restores the unpatched path cleanly.
+    attn2 = _make_umt5_attn(is_decoder=is_decoder, dtype=dtype)
+    with torch.no_grad():
+        monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "0")
+        ref2 = attn2.compute_bias(16, 16)
+        monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
+        got_layer2 = attn2.compute_bias(16, 16)
+    if dtype == torch.bfloat16:
+        assert torch.equal(got_layer2.view(torch.int16), ref2.view(torch.int16))
     else:
-        # Cross-layer sharing: a second layer reuses cached one_hot_T entry.
-        attn2 = _make_umt5_attn(is_decoder=is_decoder, dtype=dtype)
-        with torch.no_grad():
-            monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_BIAS_OPT_ENV, "0")
-            ref2 = attn2.compute_bias(16, 16)
-            monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_BIAS_OPT_ENV, "onehot")
-            got_layer2 = attn2.compute_bias(16, 16)
-        if dtype == torch.bfloat16:
-            assert torch.equal(got_layer2.view(torch.int16), ref2.view(torch.int16))
-        else:
-            assert torch.equal(got_layer2, ref2)
+        assert torch.equal(got_layer2, ref2)
 
 
 def test_umt5_pretok_opt_call_order_and_bit_exact(
@@ -189,7 +137,7 @@ def test_umt5_pretok_opt_call_order_and_bit_exact(
     """Pre-tokenizing both pos+neg removes mid-encode gap and keeps FIFO order."""
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 
-    monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV, "1")
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
     assert wan_nondit_dispatch._patch_umt5_pretok_opt() is True
 
     events: list[str] = []
@@ -225,7 +173,7 @@ def test_umt5_pretok_opt_call_order_and_bit_exact(
     pipe._prompt_clean = lambda p: p.strip()
     pipe.device = torch.device("cpu")  # type: ignore[assignment]
 
-    monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV, "0")
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "0")
     ref_pos, ref_neg = pipe.encode_prompt(
         ["abc", "abcde"],
         negative_prompt=["x", "yz"],
@@ -235,7 +183,7 @@ def test_umt5_pretok_opt_call_order_and_bit_exact(
     )
     events.clear()
 
-    monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV, "1")
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
     got_pos, got_neg = pipe.encode_prompt(
         ["abc", "abcde"],
         negative_prompt=["x", "yz"],
@@ -256,8 +204,8 @@ def test_flat_latents_h2d_bit_exact(monkeypatch: pytest.MonkeyPatch) -> None:
 
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 
-    monkeypatch.setenv(wan_nondit_dispatch.WAN_ASYNC_PREPARE_LATENTS_ENV, "1")
-    monkeypatch.setenv(wan_nondit_dispatch.WAN_FLAT_LATENTS_H2D_ENV, "1")
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_NONDIT_OPT_ENV, "1")
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
     assert wan_nondit_dispatch._patch_async_prepare_latents() is True
 
     pipe = Wan22Pipeline.__new__(Wan22Pipeline)
@@ -309,18 +257,10 @@ def test_flat_latents_h2d_bit_exact(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_rope_cache_fix_and_preblock_flush(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """RoPE cache fix caches per-request or persistently and flushes preblock."""
+    """RoPE cache fix caches persistently, clears on load_weights, and flushes."""
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
         WanTransformer3DModel,
-    )
-
-    # Start from unwrapped WanTransformer3DModel.load_weights so this test
-    # exercises the real wrappers deterministically via monkeypatch.
-    orig_load = getattr(
-        WanTransformer3DModel.load_weights,
-        "__wrapped__",
-        WanTransformer3DModel.load_weights,
     )
 
     rope_calls = 0
@@ -359,11 +299,11 @@ def test_rope_cache_fix_and_preblock_flush(
 
     monkeypatch.setattr(WanTransformer3DModel, "forward", fake_forward)
     monkeypatch.setattr(Wan22Pipeline, "diffuse", fake_diffuse)
-    monkeypatch.setattr(WanTransformer3DModel, "load_weights", orig_load)
+    monkeypatch.setattr(
+        WanTransformer3DModel, "load_weights", lambda self, *a, **kw: []
+    )
 
-    monkeypatch.delenv(wan_hlo_glue.WAN_PATCH_EMBED_OPT_ENV, raising=False)
-    monkeypatch.setenv(wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV, "1")
-    monkeypatch.setenv(wan_hlo_glue.WAN_PREBLOCK_FLUSH_ENV, "1")
+    monkeypatch.setenv(wan_hlo_glue.WAN_E2_GAPS_OPT_ENV, "1")
     wan_hlo_glue.patch_wan_hlo_glue()
 
     model = WanTransformer3DModel.__new__(WanTransformer3DModel)
@@ -392,19 +332,17 @@ def test_rope_cache_fix_and_preblock_flush(
     _ = model(x.to(torch.float32))
     assert rope_calls == 2
 
-    # Request mode clears caches when diffuse finishes.
+    # Persistent RoPE cache survives consecutive diffuse requests.
     _ = pipe.diffuse(x)
     assert rope_calls == 3
-    assert model._cached_rope_resolution is None
-    assert model._cached_rope_emb is None
-
-    # Persistent mode keeps RoPE cached across consecutive diffuse requests.
-    monkeypatch.setenv(wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV, "persistent")
-    _ = pipe.diffuse(x)
-    assert rope_calls == 4
     assert model._cached_rope_resolution == (3, 2, 2)
     _ = pipe.diffuse(x)
-    assert rope_calls == 4
+    assert rope_calls == 3
+
+    # load_weights clears persistent RoPE cache cleanly.
+    model.load_weights([])
+    assert model._cached_rope_resolution is None
+    assert model._cached_rope_emb is None
 
     # Direct preblock hook triggers non-blocking sync on TPU tensors.
     sync_calls: list[tuple[int, bool]] = []
@@ -498,7 +436,7 @@ def test_prepare_media_wrapper_and_guards(monkeypatch: pytest.MonkeyPatch) -> No
     ipc_patches._patch_direct_planar_video_ipc()  # idempotent
 
     monkeypatch.setenv(ipc_patches._FAST_U8_D2H_ENV, "1")
-    monkeypatch.setenv(ipc_patches._DIRECT_PLANAR_VIDEO_IPC_ENV, "1")
+    monkeypatch.setenv(ipc_patches._E2_GAPS_OPT_ENV, "1")
 
     # CPU tensor must NOT register prepacked i32.
     cpu_vid = torch.randn((1, 3, 2, 16, 32), dtype=torch.bfloat16)
@@ -546,7 +484,7 @@ def test_direct_planar_video_ipc_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ipc_patches, "_TPU_SHM_POOL", pool)
     monkeypatch.setenv(ipc_patches._FAST_U8_D2H_ENV, "1")
     monkeypatch.setenv(ipc_patches._ZERO_COPY_SHM_IPC_ENV, "1")
-    monkeypatch.setenv(ipc_patches._DIRECT_PLANAR_VIDEO_IPC_ENV, "1")
+    monkeypatch.setenv(ipc_patches._E2_GAPS_OPT_ENV, "1")
 
     try:
         torch.manual_seed(321)
@@ -599,8 +537,8 @@ def test_pretok_sets_mask_meta_and_skips_sdpa_d2h_fallback(
     from transformers import masking_utils
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 
-    monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_MASK_OPT_ENV, "1")
-    monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV, "1")
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_NONDIT_OPT_ENV, "1")
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
     assert wan_nondit_dispatch._patch_umt5_no_d2h_mask() is True
     assert wan_nondit_dispatch._patch_umt5_pretok_opt() is True
 
@@ -766,16 +704,16 @@ def test_umt5_cfg_branch_only_encoding_and_guards(
         assert torch.equal(neg1.view(torch.int16), ref_neg.view(torch.int16))
         assert pos1 is not None and pos1.shape == ref_pos.shape
 
-        # Opt-out flag restores 2-pass encoding.
+        # Opt-out master flag restores upstream 2-pass encoding cleanly.
         calls.clear()
-        monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_CFG_BRANCH_OPT_ENV, "0")
+        monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "0")
         pos2, neg2 = pipe.encode_prompt(
             "pos prompt",
             negative_prompt="neg prompt",
             do_classifier_free_guidance=True,
             max_sequence_length=4,
         )
-        assert calls == ["tok:pos prompt", "tok:neg prompt", "enc:1", "enc:2"]
+        assert calls == ["tok:pos prompt", "enc:1", "tok:neg prompt", "enc:2"]
         assert neg2 is not None
         assert torch.equal(pos2.view(torch.int16), ref_pos.view(torch.int16))
         assert torch.equal(neg2.view(torch.int16), ref_neg.view(torch.int16))

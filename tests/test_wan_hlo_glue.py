@@ -27,7 +27,6 @@ import torch
 from jax.sharding import Mesh, PartitionSpec
 from torch import nn
 from vllm_omni.diffusion.hooks import sequence_parallel as sp_hooks
-from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
     WanTransformer3DModel,
 )
@@ -41,14 +40,12 @@ from vllm_omni_torchtpu.patches import wan_hlo_glue
 
 _UPSTREAM_MODEL_FORWARD = WanTransformer3DModel.forward
 _UPSTREAM_LOAD_WEIGHTS = WanTransformer3DModel.load_weights
-_UPSTREAM_DIFFUSE = Wan22Pipeline.diffuse
 _UPSTREAM_SHARD_WITH_AUTO_PAD = sp_hooks.SequenceParallelSplitHook._shard_with_auto_pad
 
 
 def _reset_patches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(WanTransformer3DModel, "forward", _UPSTREAM_MODEL_FORWARD)
     monkeypatch.setattr(WanTransformer3DModel, "load_weights", _UPSTREAM_LOAD_WEIGHTS)
-    monkeypatch.setattr(Wan22Pipeline, "diffuse", _UPSTREAM_DIFFUSE)
     monkeypatch.setattr(
         sp_hooks.SequenceParallelSplitHook,
         "_shard_with_auto_pad",
@@ -57,21 +54,12 @@ def _reset_patches(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_wan_hlo_glue_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    for env_var in (
-        wan_hlo_glue.WAN_HLO_GLUE_ENV,
-        wan_hlo_glue.WAN_PATCH_EMBED_OPT_ENV,
-        wan_hlo_glue.WAN_LANE_PAD_CONTIGUOUS_ENV,
-        wan_hlo_glue.WAN_CROSS_ATTN_F32_SCALARS_ENV,
-        wan_hlo_glue.WAN_RING_PACKED_STATS_AR_ENV,
-    ):
-        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.delenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, raising=False)
+    monkeypatch.delenv(wan_hlo_glue.WAN_E2_GAPS_OPT_ENV, raising=False)
     _reset_patches(monkeypatch)
 
     assert not wan_hlo_glue.wan_hlo_glue_enabled()
-    assert not wan_hlo_glue.wan_patch_embed_opt_enabled()
-    assert not wan_hlo_glue.wan_lane_pad_contiguous_enabled()
-    assert not wan_hlo_glue.wan_cross_attn_f32_scalars_enabled()
-    assert not wan_hlo_glue.wan_ring_packed_stats_ar_enabled()
+    assert not wan_hlo_glue._e2_gaps_opt_enabled()
 
     wan_hlo_glue.patch_wan_hlo_glue()
     assert WanTransformer3DModel.forward is _UPSTREAM_MODEL_FORWARD
@@ -81,13 +69,10 @@ def test_wan_hlo_glue_master_flag_and_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, "1")
-    assert wan_hlo_glue.wan_patch_embed_opt_enabled()
-    assert wan_hlo_glue.wan_lane_pad_contiguous_enabled()
-    assert wan_hlo_glue.wan_cross_attn_f32_scalars_enabled()
-    assert wan_hlo_glue.wan_ring_packed_stats_ar_enabled()
+    assert wan_hlo_glue.wan_hlo_glue_enabled()
 
-    monkeypatch.setenv(wan_hlo_glue.WAN_PATCH_EMBED_OPT_ENV, "0")
-    assert not wan_hlo_glue.wan_patch_embed_opt_enabled()
+    monkeypatch.setenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, "0")
+    assert not wan_hlo_glue.wan_hlo_glue_enabled()
 
 
 def test_wan_lane_pad_contiguous_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -177,11 +162,10 @@ def test_ring_packed_stats_ar_matches_reference(
     mesh = Mesh(np.array(devs[:4]).reshape(ring_size, uly_size), ("ring", "uly"))
     spec_st = PartitionSpec(None, "ring", "uly", None, None)
 
-    monkeypatch.delenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, raising=False)
-    monkeypatch.setenv(wan_hlo_glue.WAN_RING_PACKED_STATS_AR_ENV, "0")
+    monkeypatch.setenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, "0")
     mk_ref, ok_ref = _make_packed_stats_runner(mesh, spec_st, d)(jax.device_put(stats))
 
-    monkeypatch.setenv(wan_hlo_glue.WAN_RING_PACKED_STATS_AR_ENV, "1")
+    monkeypatch.setenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, "1")
     pack_fn = _make_packed_stats_runner(mesh, spec_st, d)
     mk_pack, ok_pack = pack_fn(jax.device_put(stats))
 
@@ -203,8 +187,7 @@ def test_sp_frame_sliced_patch_embed_parity_and_fallback(
     from vllm_omni.diffusion.hooks.sequence_parallel import SequenceParallelInput
 
     _reset_patches(monkeypatch)
-    monkeypatch.setenv(wan_hlo_glue.WAN_PATCH_EMBED_OPT_ENV, "1")
-    monkeypatch.setenv(wan_hlo_glue.WAN_LANE_PAD_CONTIGUOUS_ENV, "1")
+    monkeypatch.setenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, "1")
 
     torch.manual_seed(7)
     # Use small Wan2.2-like geometry: F=7, H_out=8, W_out=8 -> 64 tok/frame, 448 total.
