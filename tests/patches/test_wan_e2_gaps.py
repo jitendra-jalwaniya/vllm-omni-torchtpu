@@ -46,13 +46,7 @@ def test_e2_gap_flags_default_off_and_master_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """New flags stay OFF under existing master flags; opt in cleanly."""
-    for env in (
-        wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
-        wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV,
-        wan_hlo_glue.WAN_PREBLOCK_FLUSH_ENV,
-        ipc_patches._DIRECT_PLANAR_VIDEO_IPC_ENV,
-    ):
-        monkeypatch.delenv(env, raising=False)
+    monkeypatch.delenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, raising=False)
 
     # Existing opt-in master flags MUST NOT auto-enable E2-gaps features.
     monkeypatch.setenv(wan_nondit_dispatch.WAN_NONDIT_OPT_ENV, "1")
@@ -63,20 +57,20 @@ def test_e2_gap_flags_default_off_and_master_override(
     assert not wan_nondit_dispatch._flag_enabled(
         wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV
     )
-    assert wan_hlo_glue.wan_rope_cache_fix_mode() == ""
-    assert wan_hlo_glue.wan_preblock_flush_enabled() is False
+    assert wan_hlo_glue._e2_gaps_opt_enabled() is False
     assert ipc_patches._direct_planar_video_ipc_enabled() is False
 
     # Master flag enables E2-gaps defaults, while =0 disables cleanly.
     monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
     assert wan_nondit_dispatch._flag_enabled(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV)
-    assert wan_hlo_glue.wan_rope_cache_fix_mode() == "persistent"
-    assert wan_hlo_glue.wan_preblock_flush_enabled() is True
+    assert wan_hlo_glue._e2_gaps_opt_enabled() is True
     assert ipc_patches._direct_planar_video_ipc_enabled() is True
 
-    monkeypatch.setenv(wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV, "0")
-    monkeypatch.setenv(ipc_patches._DIRECT_PLANAR_VIDEO_IPC_ENV, "0")
-    assert wan_hlo_glue.wan_rope_cache_fix_mode() == ""
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "0")
+    assert not wan_nondit_dispatch._flag_enabled(
+        wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV
+    )
+    assert wan_hlo_glue._e2_gaps_opt_enabled() is False
     assert ipc_patches._direct_planar_video_ipc_enabled() is False
 
 
@@ -263,18 +257,10 @@ def test_flat_latents_h2d_bit_exact(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_rope_cache_fix_and_preblock_flush(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """RoPE cache fix caches per-request or persistently and flushes preblock."""
+    """RoPE cache fix caches persistently, clears on load_weights, and flushes."""
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
         WanTransformer3DModel,
-    )
-
-    # Start from unwrapped WanTransformer3DModel.load_weights so this test
-    # exercises the real wrappers deterministically via monkeypatch.
-    orig_load = getattr(
-        WanTransformer3DModel.load_weights,
-        "__wrapped__",
-        WanTransformer3DModel.load_weights,
     )
 
     rope_calls = 0
@@ -313,11 +299,9 @@ def test_rope_cache_fix_and_preblock_flush(
 
     monkeypatch.setattr(WanTransformer3DModel, "forward", fake_forward)
     monkeypatch.setattr(Wan22Pipeline, "diffuse", fake_diffuse)
-    monkeypatch.setattr(WanTransformer3DModel, "load_weights", orig_load)
+    monkeypatch.setattr(WanTransformer3DModel, "load_weights", lambda self, *a, **kw: [])
 
-    monkeypatch.delenv(wan_hlo_glue.WAN_PATCH_EMBED_OPT_ENV, raising=False)
-    monkeypatch.setenv(wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV, "1")
-    monkeypatch.setenv(wan_hlo_glue.WAN_PREBLOCK_FLUSH_ENV, "1")
+    monkeypatch.setenv(wan_hlo_glue.WAN_E2_GAPS_OPT_ENV, "1")
     wan_hlo_glue.patch_wan_hlo_glue()
 
     model = WanTransformer3DModel.__new__(WanTransformer3DModel)
@@ -346,19 +330,17 @@ def test_rope_cache_fix_and_preblock_flush(
     _ = model(x.to(torch.float32))
     assert rope_calls == 2
 
-    # Request mode clears caches when diffuse finishes.
+    # Persistent RoPE cache survives consecutive diffuse requests.
     _ = pipe.diffuse(x)
     assert rope_calls == 3
-    assert model._cached_rope_resolution is None
-    assert model._cached_rope_emb is None
-
-    # Persistent mode keeps RoPE cached across consecutive diffuse requests.
-    monkeypatch.setenv(wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV, "persistent")
-    _ = pipe.diffuse(x)
-    assert rope_calls == 4
     assert model._cached_rope_resolution == (3, 2, 2)
     _ = pipe.diffuse(x)
-    assert rope_calls == 4
+    assert rope_calls == 3
+
+    # load_weights clears persistent RoPE cache cleanly.
+    model.load_weights([])
+    assert model._cached_rope_resolution is None
+    assert model._cached_rope_emb is None
 
     # Direct preblock hook triggers non-blocking sync on TPU tensors.
     sync_calls: list[tuple[int, bool]] = []
@@ -452,7 +434,7 @@ def test_prepare_media_wrapper_and_guards(monkeypatch: pytest.MonkeyPatch) -> No
     ipc_patches._patch_direct_planar_video_ipc()  # idempotent
 
     monkeypatch.setenv(ipc_patches._FAST_U8_D2H_ENV, "1")
-    monkeypatch.setenv(ipc_patches._DIRECT_PLANAR_VIDEO_IPC_ENV, "1")
+    monkeypatch.setenv(ipc_patches._E2_GAPS_OPT_ENV, "1")
 
     # CPU tensor must NOT register prepacked i32.
     cpu_vid = torch.randn((1, 3, 2, 16, 32), dtype=torch.bfloat16)
@@ -500,7 +482,7 @@ def test_direct_planar_video_ipc_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ipc_patches, "_TPU_SHM_POOL", pool)
     monkeypatch.setenv(ipc_patches._FAST_U8_D2H_ENV, "1")
     monkeypatch.setenv(ipc_patches._ZERO_COPY_SHM_IPC_ENV, "1")
-    monkeypatch.setenv(ipc_patches._DIRECT_PLANAR_VIDEO_IPC_ENV, "1")
+    monkeypatch.setenv(ipc_patches._E2_GAPS_OPT_ENV, "1")
 
     try:
         torch.manual_seed(321)
