@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 import torch
 
@@ -33,18 +32,12 @@ def _on_tpu() -> bool:
 
 def test_env_flag_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(ox.WAN_MK_OPROJ_XATTN_ENV, raising=False)
-    monkeypatch.delenv(ox.WAN_MK_TO_OUT_RES2_ENV, raising=False)
     monkeypatch.delenv(ox.WAN_MK_OPROJ_REVA2A_ENV, raising=False)
     assert not ox.wan_mk_oproj_xattn_enabled()
-    assert not ox.wan_mk_to_out_res2_enabled()
     assert not ox.wan_mk_oproj_reva2a_enabled()
 
     monkeypatch.setenv(ox.WAN_MK_OPROJ_XATTN_ENV, "1")
     assert ox.wan_mk_oproj_xattn_enabled()
-    assert not ox.wan_mk_to_out_res2_enabled()
-
-    monkeypatch.setenv(ox.WAN_MK_TO_OUT_RES2_ENV, "1")
-    assert ox.wan_mk_to_out_res2_enabled()
 
 
 def test_get_linear_weight_and_bias_cpu_returns_none() -> None:
@@ -72,44 +65,6 @@ def test_get_linear_weight_and_bias_tpu_kn_and_nk() -> None:
     res_kn = ox._get_linear_weight_and_bias(lin_kn)
     assert res_kn is not None
     assert res_kn[2] is True
-
-
-@pytest.mark.skipif(not _on_tpu(), reason="pltpu.emit_pipeline requires TPU")
-@pytest.mark.parametrize("weights_kn", [True, False])
-def test_to_out_res2_tpu_parity(weights_kn: bool) -> None:
-    rng = np.random.default_rng(42 + int(weights_kn))
-    seq_len, dim = 256, 512
-    attn_out = jnp.asarray(
-        (rng.standard_normal((1, seq_len, dim)) * 0.2).astype(np.float32)
-    ).astype(jnp.bfloat16)
-    w = jnp.asarray(
-        (rng.standard_normal((dim, dim)) * (dim ** -0.5)).astype(np.float32)
-    ).astype(jnp.bfloat16)
-    b = jnp.asarray((rng.standard_normal((dim,)) * 0.02).astype(np.float32)).astype(
-        jnp.bfloat16
-    )
-    x_res = jnp.asarray(
-        (rng.standard_normal((1, seq_len, dim)) * 0.5).astype(np.float32)
-    ).astype(jnp.bfloat16)
-
-    out = ox.to_out_res2_bshd(
-        attn_out,
-        w,
-        b,
-        x_res,
-        bm=128,
-        weights_kn=weights_kn,
-        interpret=False,
-    )
-    w_kn = w if weights_kn else w.T
-    ref = (
-        x_res.astype(jnp.float32)
-        + attn_out.astype(jnp.float32) @ w_kn.astype(jnp.float32)
-        + b.astype(jnp.float32)
-    ).astype(jnp.bfloat16)
-    diff = np.abs(np.asarray(out, dtype=np.float32) - np.asarray(ref, dtype=np.float32))
-    assert float(diff.mean()) < 5e-4
-    assert float(diff.max()) < 5e-3
 
 
 @pytest.mark.skipif(not _on_tpu(), reason="requires TPU runtime")

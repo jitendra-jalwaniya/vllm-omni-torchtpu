@@ -384,7 +384,7 @@ def test_hook_dispatch_kn_pack_and_kv_cache_and_fallback(
     assert blk.attn2.fallback_calls == 1
 
 
-def test_composition_kv_cache_and_track_d_coexistence(
+def test_composition_kv_cache_and_oproj_block_forward(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify composition with the cross-KV cache and the MK_OPROJ_XATTN forward."""
@@ -511,15 +511,8 @@ def test_composition_kv_cache_and_track_d_coexistence(
     )
     cross_attn_subblock._cross_attn_subblock_op.cache_clear()
 
-    # Coexistence: if Track D xattn chain is enabled, patch is a no-op.
+    # Enable stacked with the MK_OPROJ_XATTN block forward + active KV cache.
     monkeypatch.setenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_ENV, "1")
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN", "1")
-    orig_tf_fwd = WanTransformerBlock.forward
-    cross_attn_subblock.patch_wan_cross_attn_subblock()
-    assert WanTransformerBlock.forward is orig_tf_fwd
-
-    # Now enable standalone / stacked with REVA2A (XATTN_CHAIN=0) + active KV cache.
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN", "0")
     cross_attn_subblock.patch_wan_cross_attn_subblock()
     blk = WanTransformerBlock()
     x = _tpu((torch.randn(batch, sq, dim) * 0.25).to(torch.bfloat16))

@@ -20,7 +20,7 @@ Fuses the full ``WanTransformerBlock`` cross-attention sub-block:
 
 inside ONE ``pallas.jax_op`` boundary while **preserving XLA's native
 ~1,050 TF/s MXU ``dot_general`` GEMMs** for ``cross_q`` and ``to_out2``
-(unlike custom Pallas GEMMs in Track D's ``to_out_res2``/``xattn_chain``).
+(rather than replacing them with custom Pallas GEMMs).
 
 Eliminates:
 - Standalone ``pallas::wan_layernorm`` ``tpu_custom_call`` layout fences when
@@ -726,16 +726,6 @@ def patch_wan_cross_attn_subblock() -> None:
     if not wan_mk_cross_attn_enabled():
         return
     ln2_mode = _resolve_ln2_mode()
-
-    if (
-        env_bool("VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN", False)()
-        or env_bool("VLLM_OMNI_TPU_WAN_MK_TO_OUT_RES2", False)()
-    ):
-        logger.warning(
-            "Skipping %s because Track D cross-attn hook is active.",
-            WAN_MK_CROSS_ATTN_ENV,
-        )
-        return
 
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
         WanTransformerBlock,
