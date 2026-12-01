@@ -34,8 +34,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.layout import Layout, with_layout_constraint
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
-
 NUM_SUBLANES = 8
 NUM_LANES = 128
 F32 = jnp.float32
@@ -74,15 +72,11 @@ class FfnNOuterV2Config:
     vmem_limit_bytes: int = 59 * 1024 * 1024
     lp_scheduler: bool = True
     gelu_impl: str = "tanh"  # "tanh" | "logistic"
-    # Optional: fuse LN3+AdaLN3 into M-outer W_up (single x read, zero xn HBM).
-    fuse_norm: bool = False
     sub_n_up: int = 256  # inner dot N tile for fused M-outer W_up (256 or 512)
     norm_rows: int = 16  # rows per VREG group in peeled fused LN3 (16 beats 8/32)
     snake_up: bool = True  # reverse ci on odd mi to reuse edge weight chunk
     f32_bias_up: bool = False  # add b_up directly in FP32 (skips bf16 round-trip)
     one_pass_norm: bool = False  # opt-in FP32 E[x^2]-E[x]^2 variance (-27 us)
-    # Optional: use XLA (K, N) for W_up+GELU and Pallas N-outer for W_dn+gate+res
-    hybrid_xla_up: bool = False
 
 
 DEFAULT_NOUTER_V2_CONFIG = FfnNOuterV2Config()
@@ -408,62 +402,46 @@ def _cparams(
 
 
 def _check_cfg(seq_len: int, dim: int, ffn_dim: int, cfg: FfnNOuterV2Config) -> None:
-    checks: list[tuple[bool, str]] = []
-    if not cfg.hybrid_xla_up:
-        ep_up_base = cfg.bm_up if cfg.fuse_norm else _SUB_M
-        checks.extend(
-            (
-                (seq_len % cfg.bm_up == 0 and cfg.bm_up % _SUB_M == 0, "bm_up"),
-                (ffn_dim % cfg.bn_up == 0 and cfg.bn_up % _SUB_N == 0, "bn_up"),
-                (dim % cfg.bk_up == 0 and cfg.bk_up % NUM_LANES == 0, "bk_up"),
-                (
-                    ep_up_base % cfg.ep_rows_up == 0
-                    and cfg.ep_rows_up % NUM_SUBLANES == 0,
-                    "ep_up",
-                ),
-            )
-        )
-        if cfg.fuse_norm:
-            checks.extend(
-                (
-                    (
-                        cfg.sub_n_up >= _SUB_N
-                        and cfg.sub_n_up % _SUB_N == 0
-                        and cfg.bn_up % cfg.sub_n_up == 0,
-                        "sub_n_up",
-                    ),
-                    (
-                        cfg.norm_rows >= NUM_SUBLANES
-                        and cfg.norm_rows % NUM_SUBLANES == 0
-                        and cfg.bm_up % cfg.norm_rows == 0,
-                        "norm_rows",
-                    ),
-                )
-            )
-    checks.extend(
+    checks: tuple[tuple[bool, str], ...] = (
+        (seq_len % cfg.bm_up == 0 and cfg.bm_up % _SUB_M == 0, "bm_up"),
+        (ffn_dim % cfg.bn_up == 0 and cfg.bn_up % _SUB_N == 0, "bn_up"),
+        (dim % cfg.bk_up == 0 and cfg.bk_up % NUM_LANES == 0, "bk_up"),
         (
-            (seq_len % cfg.bm_dn == 0 and cfg.bm_dn % _SUB_M == 0, "bm_dn"),
-            (dim % cfg.bn_dn == 0 and cfg.bn_dn % _SUB_N == 0, "bn_dn"),
-            (ffn_dim % cfg.bk_dn == 0 and cfg.bk_dn % NUM_LANES == 0, "bk_dn"),
-            (
-                cfg.sub_m_dn >= _SUB_M
-                and cfg.sub_m_dn % _SUB_M == 0
-                and cfg.bm_dn % cfg.sub_m_dn == 0,
-                "sub_m_dn",
-            ),
-            (
-                cfg.sub_n_dn >= _SUB_N
-                and cfg.sub_n_dn % _SUB_N == 0
-                and cfg.bn_dn % cfg.sub_n_dn == 0,
-                "sub_n_dn",
-            ),
-            (
-                cfg.sub_m_dn % cfg.ep_rows_dn == 0
-                and cfg.ep_rows_dn % NUM_SUBLANES == 0,
-                "ep_dn",
-            ),
-            (cfg.gelu_impl in ("tanh", "logistic"), "gelu_impl"),
-        )
+            cfg.bm_up % cfg.ep_rows_up == 0 and cfg.ep_rows_up % NUM_SUBLANES == 0,
+            "ep_up",
+        ),
+        (
+            cfg.sub_n_up >= _SUB_N
+            and cfg.sub_n_up % _SUB_N == 0
+            and cfg.bn_up % cfg.sub_n_up == 0,
+            "sub_n_up",
+        ),
+        (
+            cfg.norm_rows >= NUM_SUBLANES
+            and cfg.norm_rows % NUM_SUBLANES == 0
+            and cfg.bm_up % cfg.norm_rows == 0,
+            "norm_rows",
+        ),
+        (seq_len % cfg.bm_dn == 0 and cfg.bm_dn % _SUB_M == 0, "bm_dn"),
+        (dim % cfg.bn_dn == 0 and cfg.bn_dn % _SUB_N == 0, "bn_dn"),
+        (ffn_dim % cfg.bk_dn == 0 and cfg.bk_dn % NUM_LANES == 0, "bk_dn"),
+        (
+            cfg.sub_m_dn >= _SUB_M
+            and cfg.sub_m_dn % _SUB_M == 0
+            and cfg.bm_dn % cfg.sub_m_dn == 0,
+            "sub_m_dn",
+        ),
+        (
+            cfg.sub_n_dn >= _SUB_N
+            and cfg.sub_n_dn % _SUB_N == 0
+            and cfg.bn_dn % cfg.sub_n_dn == 0,
+            "sub_n_dn",
+        ),
+        (
+            cfg.sub_m_dn % cfg.ep_rows_dn == 0 and cfg.ep_rows_dn % NUM_SUBLANES == 0,
+            "ep_dn",
+        ),
+        (cfg.gelu_impl in ("tanh", "logistic"), "gelu_impl"),
     )
     for ok, name in checks:
         if not ok:
@@ -490,114 +468,82 @@ def wan_ffn_up_v2(
     if not interpret:
         x = with_layout_constraint(x, Layout((0, 1, 2)))
 
-    if cfg.fuse_norm and not cfg.hybrid_xla_up:
-        chunk_packed = w_up.ndim == 3
-        n_chunks = ffn_dim // cfg.bn_up
-        n_m = seq_len // cfg.bm_up
-        b_up_8 = jnp.broadcast_to(
-            b_up.reshape(1, ffn_dim).astype(F32), (NUM_SUBLANES, ffn_dim)
-        )
-        scale_b = _pack_vec(scale, dim)
-        shift_b = _pack_vec(shift, dim)
-        w_mode = pl.Buffered(cfg.w_buf_up)
-
-        def _ci_map(mi: Any, ci: Any) -> Any:
-            if not cfg.snake_up:
-                return ci
-            return jnp.where((mi & 1) == 0, ci, (n_chunks - 1) - ci)
-
-        if chunk_packed:
-            w_spec = pl.BlockSpec(
-                (None, dim, cfg.bn_up),
-                lambda mi, ci: (_ci_map(mi, ci), 0, 0),
-                pipeline_mode=w_mode,
-            )
-        else:
-            w_spec = pl.BlockSpec(
-                (dim, cfg.bn_up),
-                lambda mi, ci: (0, _ci_map(mi, ci)),
-                pipeline_mode=w_mode,
-            )
-        cparams = _cparams(
-            cfg, interpret, dimension_semantics=("arbitrary", "arbitrary")
-        )
-
-        def _run_fused(
-            x_2d: jax.Array, sc_2d: jax.Array, sh_2d: jax.Array
-        ) -> jax.Array:
-            return pl.pallas_call(
-                functools.partial(
-                    _mouter_norm_up_kernel,
-                    bm=cfg.bm_up,
-                    bn=cfg.bn_up,
-                    dim=dim,
-                    bk=cfg.bk_up,
-                    sub_n=cfg.sub_n_up,
-                    ep_rows=cfg.ep_rows_up,
-                    norm_rows=cfg.norm_rows,
-                    eps=eps,
-                    gelu_impl=cfg.gelu_impl,
-                    f32_bias=cfg.f32_bias_up,
-                    one_pass_norm=cfg.one_pass_norm,
-                ),
-                out_shape=jax.ShapeDtypeStruct((seq_len, ffn_dim), x.dtype),
-                grid=(n_m, n_chunks),
-                in_specs=[
-                    pl.BlockSpec((cfg.bm_up, dim), lambda mi, ci: (mi, 0)),
-                    w_spec,
-                    pl.BlockSpec(
-                        (NUM_SUBLANES, cfg.bn_up),
-                        lambda mi, ci: (0, _ci_map(mi, ci)),
-                    ),
-                    pl.BlockSpec((NUM_SUBLANES, dim), lambda mi, ci: (0, 0)),
-                    pl.BlockSpec((NUM_SUBLANES, dim), lambda mi, ci: (0, 0)),
-                ],
-                out_specs=pl.BlockSpec(
-                    (cfg.bm_up, cfg.bn_up),
-                    lambda mi, ci: (mi, _ci_map(mi, ci)),
-                ),
-                scratch_shapes=[pltpu.VMEM((cfg.bm_up, dim), x.dtype)],
-                compiler_params=cparams,
-                interpret=interpret,
-                name="wan_ffn_mouter_norm_up_v2",
-            )(x_2d, w_up, b_up_8, sc_2d, sh_2d)
-
-        if batch == 1:
-            g = _run_fused(x[0], scale_b[0], shift_b[0])[None]
-        else:
-            sc_in = jnp.broadcast_to(scale_b, (batch, NUM_SUBLANES, dim))
-            sh_in = jnp.broadcast_to(shift_b, (batch, NUM_SUBLANES, dim))
-            g = jax.vmap(_run_fused)(x, sc_in, sh_in)
-        if not interpret:
-            g = with_layout_constraint(g, Layout((0, 1, 2)))
-        return g
-
-    if not cfg.hybrid_xla_up:
-        raise ValueError(
-            "wan_ffn_up_v2 requires cfg.fuse_norm=True or cfg.hybrid_xla_up=True."
-        )
-
-    xn = wan_layer_norm_adaln(
-        x,
-        scale,
-        shift,
-        eps=eps,
-        has_adaln=True,
-        has_weight=False,
-        has_bias=False,
-        interpret=interpret,
+    chunk_packed = w_up.ndim == 3
+    n_chunks = ffn_dim // cfg.bn_up
+    n_m = seq_len // cfg.bm_up
+    b_up_8 = jnp.broadcast_to(
+        b_up.reshape(1, ffn_dim).astype(F32), (NUM_SUBLANES, ffn_dim)
     )
+    scale_b = _pack_vec(scale, dim)
+    shift_b = _pack_vec(shift, dim)
+    w_mode = pl.Buffered(cfg.w_buf_up)
 
-    w2d = (
-        jnp.transpose(w_up, (1, 0, 2)).reshape(dim, ffn_dim) if w_up.ndim == 3 else w_up
-    )
-    h = jnp.einsum("bsk,kn->bsn", xn, w2d) + b_up
-    hf = h.astype(F32)
-    u = hf * (F32(_GELU_SQRT_2_OVER_PI) + F32(_GELU_SQRT_2_OVER_PI_X_C) * (hf * hf))
-    acc_mode = getattr(getattr(lax, "AccuracyMode", None), "HIGHEST", None)
-    t = lax.tanh(u, accuracy=acc_mode) if acc_mode is not None else lax.tanh(u)
-    g = (F32(0.5) * hf * (F32(1.0) + t)).astype(x.dtype)
-    return lax.optimization_barrier(g)
+    def _ci_map(mi: Any, ci: Any) -> Any:
+        if not cfg.snake_up:
+            return ci
+        return jnp.where((mi & 1) == 0, ci, (n_chunks - 1) - ci)
+
+    if chunk_packed:
+        w_spec = pl.BlockSpec(
+            (None, dim, cfg.bn_up),
+            lambda mi, ci: (_ci_map(mi, ci), 0, 0),
+            pipeline_mode=w_mode,
+        )
+    else:
+        w_spec = pl.BlockSpec(
+            (dim, cfg.bn_up),
+            lambda mi, ci: (0, _ci_map(mi, ci)),
+            pipeline_mode=w_mode,
+        )
+    cparams = _cparams(cfg, interpret, dimension_semantics=("arbitrary", "arbitrary"))
+
+    def _run_fused(x_2d: jax.Array, sc_2d: jax.Array, sh_2d: jax.Array) -> jax.Array:
+        return pl.pallas_call(
+            functools.partial(
+                _mouter_norm_up_kernel,
+                bm=cfg.bm_up,
+                bn=cfg.bn_up,
+                dim=dim,
+                bk=cfg.bk_up,
+                sub_n=cfg.sub_n_up,
+                ep_rows=cfg.ep_rows_up,
+                norm_rows=cfg.norm_rows,
+                eps=eps,
+                gelu_impl=cfg.gelu_impl,
+                f32_bias=cfg.f32_bias_up,
+                one_pass_norm=cfg.one_pass_norm,
+            ),
+            out_shape=jax.ShapeDtypeStruct((seq_len, ffn_dim), x.dtype),
+            grid=(n_m, n_chunks),
+            in_specs=[
+                pl.BlockSpec((cfg.bm_up, dim), lambda mi, ci: (mi, 0)),
+                w_spec,
+                pl.BlockSpec(
+                    (NUM_SUBLANES, cfg.bn_up),
+                    lambda mi, ci: (0, _ci_map(mi, ci)),
+                ),
+                pl.BlockSpec((NUM_SUBLANES, dim), lambda mi, ci: (0, 0)),
+                pl.BlockSpec((NUM_SUBLANES, dim), lambda mi, ci: (0, 0)),
+            ],
+            out_specs=pl.BlockSpec(
+                (cfg.bm_up, cfg.bn_up),
+                lambda mi, ci: (mi, _ci_map(mi, ci)),
+            ),
+            scratch_shapes=[pltpu.VMEM((cfg.bm_up, dim), x.dtype)],
+            compiler_params=cparams,
+            interpret=interpret,
+            name="wan_ffn_mouter_norm_up_v2",
+        )(x_2d, w_up, b_up_8, sc_2d, sh_2d)
+
+    if batch == 1:
+        g = _run_fused(x[0], scale_b[0], shift_b[0])[None]
+    else:
+        sc_in = jnp.broadcast_to(scale_b, (batch, NUM_SUBLANES, dim))
+        sh_in = jnp.broadcast_to(shift_b, (batch, NUM_SUBLANES, dim))
+        g = jax.vmap(_run_fused)(x, sc_in, sh_in)
+    if not interpret:
+        g = with_layout_constraint(g, Layout((0, 1, 2)))
+    return g
 
 
 @functools.partial(jax.jit, static_argnames=("cfg", "interpret"))
@@ -778,17 +724,13 @@ def wan_ffn_nouter_v2_op(
         )
 
     tag = "ck" if chunk_packed else "kn"
-    fn_tag = (
-        f"_fn1_su{cfg.sub_n_up}_nr{cfg.norm_rows}"
-        f"_sn{int(cfg.snake_up)}_fb{int(cfg.f32_bias_up)}_1p{int(cfg.one_pass_norm)}"
-        if cfg.fuse_norm
-        else ""
-    )
     name = (
         f"pallas::wan_ffn_v2_{tag}_u{cfg.bm_up}x{cfg.bn_up}x{cfg.bk_up}b{cfg.w_buf_up}"
         f"_d{cfg.bm_dn}x{cfg.bn_dn}x{cfg.bk_dn}b{cfg.w_buf_dn}"
         f"_s{cfg.sub_m_dn}x{cfg.sub_n_dn}_pf{int(cfg.prefetch_w_dn)}"
-        f"_lp{int(cfg.lp_scheduler)}_{cfg.gelu_impl}_hx{int(cfg.hybrid_xla_up)}{fn_tag}"
+        f"_lp{int(cfg.lp_scheduler)}_{cfg.gelu_impl}"
+        f"_su{cfg.sub_n_up}_nr{cfg.norm_rows}"
+        f"_sn{int(cfg.snake_up)}_fb{int(cfg.f32_bias_up)}_1p{int(cfg.one_pass_norm)}"
     )
     op = pallas.jax_op(name, _fn)
     op.register_fake(lambda x, *_: x.new_empty(x.shape))

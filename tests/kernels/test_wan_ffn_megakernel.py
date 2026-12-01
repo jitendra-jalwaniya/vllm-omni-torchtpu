@@ -210,7 +210,6 @@ def _small_cfg(
     bk_up: int = 128,
     bk_dn: int = 128,
     gelu_impl: str = "tanh",
-    hybrid_xla_up: bool = False,
 ) -> ffn_nouter_v2.FfnNOuterV2Config:
     return ffn_nouter_v2.FfnNOuterV2Config(
         bm_up=256,
@@ -221,10 +220,10 @@ def _small_cfg(
         bn_dn=256,
         bk_dn=bk_dn,
         w_buf_dn=1,
-        ep_rows_up=32,
+        ep_rows_up=64,
         ep_rows_dn=64,
         gelu_impl=gelu_impl,
-        hybrid_xla_up=hybrid_xla_up,
+        sub_n_up=256,
     )
 
 
@@ -358,7 +357,7 @@ def test_wan_ffn_dn_v2_jaxpr_epilogue_dtypes():
 def test_wan_ffn_nouter_v2_end_to_end_interpret():
     rng = np.random.default_rng(7)
     seq_len, dim, ffn_dim = 256, 256, 256
-    cfg = _small_cfg(bk_up=128, bk_dn=128, hybrid_xla_up=True)
+    cfg = _small_cfg(bk_up=128, bk_dn=128)
 
     x = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
     scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
@@ -369,7 +368,7 @@ def test_wan_ffn_nouter_v2_end_to_end_interpret():
     wd_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
     bd = _bf16_jax(rng, (dim,), scale=0.1)
 
-    wu_in = wan_kn_tile_pack.pack_kn(wu_nk)
+    wu_in = wan_kn_tile_pack.pack_kn_chunks(wu_nk, cfg.bn_up, chunk_axis="n")
     wd_in = wan_kn_tile_pack.pack_kn_chunks(wd_nk, cfg.bn_dn, chunk_axis="n")
 
     out = ffn_nouter_v2.wan_ffn_nouter_v2(
@@ -458,11 +457,13 @@ def test_check_cfg_rejects_bad_values():
             256,
             256,
             ffn_nouter_v2.FfnNOuterV2Config(
+                bm_up=256,
+                bn_up=256,
+                bk_up=128,
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
                 sub_m_dn=512,
-                hybrid_xla_up=True,
             ),
         )
     with pytest.raises(ValueError, match="sub_n_dn"):
@@ -471,28 +472,15 @@ def test_check_cfg_rejects_bad_values():
             256,
             256,
             ffn_nouter_v2.FfnNOuterV2Config(
+                bm_up=256,
+                bn_up=256,
+                bk_up=128,
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
                 sub_n_dn=128,
-                hybrid_xla_up=True,
             ),
         )
-    # hybrid_xla_up=True must skip up-kernel divisibility checks (e.g. dummy S=256).
-    ffn_nouter_v2._check_cfg(
-        256,
-        256,
-        256,
-        ffn_nouter_v2.FfnNOuterV2Config(
-            bm_up=512,
-            bn_up=1536,
-            bk_up=1024,
-            bm_dn=256,
-            bn_dn=256,
-            bk_dn=128,
-            hybrid_xla_up=True,
-        ),
-    )
 
 
 @pytest.mark.usefixtures("_pin_jax_cpu")
@@ -505,6 +493,9 @@ def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any):
     bm_dn, bn_dn, sub_n = 256, 512, 256
     seq_len, dim, ffn_dim = n_m * bm_dn, 1024, 256
     cfg = ffn_nouter_v2.FfnNOuterV2Config(
+        bm_up=256,
+        bn_up=256,
+        bk_up=128,
         bm_dn=bm_dn,
         bn_dn=bn_dn,
         bk_dn=128,
@@ -513,7 +504,6 @@ def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any):
         prefetch_w_dn=True,
         ep_rows_dn=64,
         lp_scheduler=False,
-        hybrid_xla_up=True,
     )
     g = _bf16_jax(rng, (1, seq_len, ffn_dim), scale=1.5)
     x_res = _bf16_jax(rng, (1, seq_len, dim), scale=3.0)
@@ -550,13 +540,15 @@ def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any):
 
 def test_wan_ffn_dn_v2_prefetch_rejects_bad_weight_shape():
     cfg = ffn_nouter_v2.FfnNOuterV2Config(
+        bm_up=256,
+        bn_up=256,
+        bk_up=128,
         bm_dn=256,
         bn_dn=512,
         bk_dn=128,
         sub_m_dn=256,
         sub_n_dn=256,
         prefetch_w_dn=True,
-        hybrid_xla_up=True,
     )
     g = jnp.zeros((1, 256, 256), dtype=jnp.bfloat16)
     x = jnp.zeros((1, 256, 512), dtype=jnp.bfloat16)
@@ -589,6 +581,9 @@ def test_wan_ffn_dn_v2_sub512_tiling_bit_exact():
     rng = np.random.default_rng(17)
     seq_len, dim, ffn_dim = 512, 512, 256
     cfg = ffn_nouter_v2.FfnNOuterV2Config(
+        bm_up=256,
+        bn_up=256,
+        bk_up=128,
         bm_dn=512,
         bn_dn=512,
         bk_dn=128,
@@ -596,7 +591,6 @@ def test_wan_ffn_dn_v2_sub512_tiling_bit_exact():
         sub_n_dn=512,
         prefetch_w_dn=False,
         lp_scheduler=False,
-        hybrid_xla_up=True,
     )
     g = _bf16_jax(rng, (1, seq_len, ffn_dim), scale=1.2)
     x_res = _bf16_jax(rng, (1, seq_len, dim), scale=2.0)
@@ -617,26 +611,26 @@ def test_nouter_cfg_smart_defaults(monkeypatch: pytest.MonkeyPatch):
     for suffix in ("BM_DN", "BN_DN", "SUB_M_DN", "SUB_N_DN", "PREFETCH_W_DN", "LP"):
         monkeypatch.delenv(f"VLLM_OMNI_TPU_WAN_MK_FFN_{suffix}", raising=False)
 
-    cfg = mod._nouter_cfg(hybrid_xla_up=True)
+    cfg = mod._nouter_cfg()
     assert (cfg.bm_dn, cfg.bn_dn, cfg.sub_m_dn, cfg.sub_n_dn) == (512, 1024, 512, 512)
     assert cfg.prefetch_w_dn is True
     assert cfg.lp_scheduler is False
 
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_PREFETCH_W_DN", "0")
-    cfg_nopf = mod._nouter_cfg(hybrid_xla_up=True)
+    cfg_nopf = mod._nouter_cfg()
     assert (cfg_nopf.sub_m_dn, cfg_nopf.sub_n_dn) == (512, 512)
     assert cfg_nopf.prefetch_w_dn is False
     monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_PREFETCH_W_DN")
 
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_SUB_N_DN", "256")
-    cfg_s256 = mod._nouter_cfg(hybrid_xla_up=True)
+    cfg_s256 = mod._nouter_cfg()
     assert cfg_s256.prefetch_w_dn is False
     monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_SUB_N_DN")
 
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_BM_DN", "256")
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_BN_DN", "1280")
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_LP", "1")
-    cfg_256 = mod._nouter_cfg(hybrid_xla_up=True)
+    cfg_256 = mod._nouter_cfg()
     assert (cfg_256.sub_m_dn, cfg_256.sub_n_dn) == (256, 256)
     assert cfg_256.prefetch_w_dn is False
     assert cfg_256.lp_scheduler is True
@@ -644,9 +638,7 @@ def test_nouter_cfg_smart_defaults(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_BM_DN")
     monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_BN_DN")
     monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_LP")
-    cfg_mo = mod._nouter_cfg(hybrid_xla_up=False, fuse_norm=True)
-    assert cfg_mo.fuse_norm is True
-    assert cfg_mo.hybrid_xla_up is False
+    cfg_mo = mod._nouter_cfg()
     assert cfg_mo.sub_n_up == 512
     assert cfg_mo.norm_rows == 16
     assert cfg_mo.ep_rows_up == 64
@@ -678,14 +670,12 @@ def test_wan_ffn_up_v2_mouter_fused_norm_exact(
         bk_dn=128,
         ep_rows_up=64,
         gelu_impl="logistic",
-        fuse_norm=True,
         sub_n_up=256,
         norm_rows=16,
         snake_up=snake_up,
         f32_bias_up=f32_bias_up,
         one_pass_norm=one_pass_norm,
         lp_scheduler=False,
-        hybrid_xla_up=False,
     )
     x = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
     scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
@@ -763,7 +753,6 @@ def test_check_cfg_fuse_norm_validation():
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
-                fuse_norm=True,
                 norm_rows=12,
             ),
         )
@@ -779,7 +768,6 @@ def test_check_cfg_fuse_norm_validation():
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
-                fuse_norm=True,
                 sub_n_up=512,
             ),
         )

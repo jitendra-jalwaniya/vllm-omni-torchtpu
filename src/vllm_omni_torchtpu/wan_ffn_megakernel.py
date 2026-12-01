@@ -17,14 +17,9 @@ Off by default and math-exact (BF16 inputs/weights, FP32 accumulation, exact
 FP32 tanh-GELU). Routes ``WanTransformerBlock``'s
 ``norm3 -> ffn -> * gate + hidden`` through one ``pallas.jax_op`` via deferring
 ``norm3``/``ffn`` stand-ins (composes with ``wan_block_boundary`` and existing
-norm patches). Modes via ``VLLM_OMNI_TPU_WAN_MK_FFN_MODE``:
-
-- ``nouter_hybrid`` (default): single-pass Pallas ``wan_layer_norm_adaln`` +
-  XLA ``(K, N)`` ``W_up`` + exact FP32 ``lax.tanh`` GELU + flat 2D-grid
-  N-outer Pallas ``wan_ffn_dn_v2``.
-- ``mouter_up``: M-outer Pallas fused ``LN3 + AdaLN3 -> W_up -> exact GELU``
-  (single ``x`` HBM read, no normalized activation round-trip) + N-outer Pallas
-  ``wan_ffn_dn_v2``.
+norm patches): M-outer Pallas fused ``LN3 + AdaLN3 -> W_up -> exact GELU``
+(single ``x`` HBM read, no normalized activation round-trip) + N-outer Pallas
+``wan_ffn_dn_v2``.
 
 Set ``VLLM_OMNI_TPU_WAN_MK_FFN_REPLACE_WEIGHTS=1`` (default) to release the
 original ``(N, K)`` HBM weight after one-time packing (zero static HBM bloat).
@@ -56,13 +51,13 @@ def _env_int(prefix: str, suffix: str, default: int) -> int:
     return int(os.environ.get(f"{prefix}_{suffix}", default))
 
 
-def _nouter_cfg(hybrid_xla_up: bool, *, fuse_norm: bool = False) -> Any:
+def _nouter_cfg() -> Any:
     from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import FfnNOuterV2Config
 
     bn_up = _env_int(WAN_MK_FFN_ENV, "BN_UP", 1536)
     bm_dn = _env_int(WAN_MK_FFN_ENV, "BM_DN", 512)
     bn_dn = _env_int(WAN_MK_FFN_ENV, "BN_DN", 1024)
-    default_sub_n_up = 512 if (fuse_norm and bn_up % 512 == 0) else 256
+    default_sub_n_up = 512 if bn_up % 512 == 0 else 256
     default_sub_m = 512 if bm_dn % 512 == 0 else 256
     default_sub_n = 512 if bn_dn % 512 == 0 else 256
     sub_m_dn = _env_int(WAN_MK_FFN_ENV, "SUB_M_DN", default_sub_m)
@@ -72,7 +67,6 @@ def _nouter_cfg(hybrid_xla_up: bool, *, fuse_norm: bool = False) -> Any:
         if (bm_dn == 512 and bn_dn == 1024 and sub_m_dn == 512 and sub_n_dn == 512)
         else 0
     )
-    default_gelu = "logistic" if fuse_norm else "tanh"
     return FfnNOuterV2Config(
         bm_up=_env_int(WAN_MK_FFN_ENV, "BM_UP", 512),
         bn_up=bn_up,
@@ -82,21 +76,19 @@ def _nouter_cfg(hybrid_xla_up: bool, *, fuse_norm: bool = False) -> Any:
         bn_dn=bn_dn,
         bk_dn=_env_int(WAN_MK_FFN_ENV, "BK_DN", 1536),
         w_buf_dn=_env_int(WAN_MK_FFN_ENV, "WBUF_DN", 1),
-        ep_rows_up=_env_int(WAN_MK_FFN_ENV, "EP_UP", 64 if fuse_norm else 32),
+        ep_rows_up=_env_int(WAN_MK_FFN_ENV, "EP_UP", 64),
         ep_rows_dn=_env_int(WAN_MK_FFN_ENV, "EP_DN", 64),
         sub_m_dn=sub_m_dn,
         sub_n_dn=sub_n_dn,
         prefetch_w_dn=_env_int(WAN_MK_FFN_ENV, "PREFETCH_W_DN", default_pf) == 1,
         vmem_limit_bytes=_env_int(WAN_MK_FFN_ENV, "VMEM_MIB", 59) * 1024 * 1024,
         lp_scheduler=_env_int(WAN_MK_FFN_ENV, "LP", 0) == 1,
-        gelu_impl=os.environ.get(f"{WAN_MK_FFN_ENV}_GELU", default_gelu).strip(),
-        fuse_norm=fuse_norm,
+        gelu_impl=os.environ.get(f"{WAN_MK_FFN_ENV}_GELU", "logistic").strip(),
         sub_n_up=_env_int(WAN_MK_FFN_ENV, "SUB_N_UP", default_sub_n_up),
         norm_rows=_env_int(WAN_MK_FFN_ENV, "NORM_ROWS", 16),
         snake_up=_env_int(WAN_MK_FFN_ENV, "SNAKE_UP", 1) == 1,
-        f32_bias_up=_env_int(WAN_MK_FFN_ENV, "F32_BIAS_UP", 1 if fuse_norm else 0) == 1,
+        f32_bias_up=_env_int(WAN_MK_FFN_ENV, "F32_BIAS_UP", 1) == 1,
         one_pass_norm=_env_int(WAN_MK_FFN_ENV, "NORM_1PASS", 0) == 1,
-        hybrid_xla_up=hybrid_xla_up,
     )
 
 
@@ -127,7 +119,6 @@ class _PendingFfn:
 def _install_ffn(
     block: Any,
     *,
-    mode: str,
     cfg: Any,
     replace_weights: bool,
 ) -> None:
@@ -139,7 +130,7 @@ def _install_ffn(
     orig_norm3, orig_ffn = norm3.forward, ffn.forward
     eps = float(norm3.eps)
     pending: dict[str, Any] = {}
-    req_bm = cfg.bm_dn if mode == "nouter_hybrid" else max(cfg.bm_up, cfg.bm_dn)
+    req_bm = max(cfg.bm_up, cfg.bm_dn)
 
     def _supported(x: Any) -> bool:
         return (
@@ -161,12 +152,9 @@ def _install_ffn(
             wan_ffn_nouter_v2_op,
         )
 
-        if mode == "nouter_hybrid":
-            w_up = wan_kn_tile_pack.packed_kn_2d(up, replace=replace_weights)
-        else:
-            w_up = wan_kn_tile_pack.packed_weight(
-                up, cfg.bn_up, chunk_axis="n", replace=replace_weights
-            )
+        w_up = wan_kn_tile_pack.packed_weight(
+            up, cfg.bn_up, chunk_axis="n", replace=replace_weights
+        )
         if cfg.prefetch_w_dn:
             w_dn = wan_kn_tile_pack.packed_weight_subchunks(
                 dn, cfg.bn_dn, cfg.sub_n_dn, replace=replace_weights
@@ -212,16 +200,7 @@ def patch_wan_ffn_megakernel() -> None:
     if getattr(WanTransformerBlock.forward, _PATCHED, False):
         return
 
-    mode = os.environ.get(f"{WAN_MK_FFN_ENV}_MODE", "nouter_hybrid").strip().lower()
-    if mode not in ("nouter_hybrid", "mouter_up"):
-        raise ValueError(
-            f"Unknown {WAN_MK_FFN_ENV}_MODE={mode!r}; expected "
-            "'nouter_hybrid' or 'mouter_up'."
-        )
-    cfg = _nouter_cfg(
-        hybrid_xla_up=(mode == "nouter_hybrid"),
-        fuse_norm=(mode == "mouter_up"),
-    )
+    cfg = _nouter_cfg()
     replace_weights = _env_int(WAN_MK_FFN_ENV, "REPLACE_WEIGHTS", 1) == 1
     orig_forward = WanTransformerBlock.forward
 
@@ -229,7 +208,6 @@ def patch_wan_ffn_megakernel() -> None:
         if not getattr(self, _INSTALLED, False):
             _install_ffn(
                 self,
-                mode=mode,
                 cfg=cfg,
                 replace_weights=replace_weights,
             )
@@ -238,9 +216,8 @@ def patch_wan_ffn_megakernel() -> None:
     setattr(_mk_ffn_block_forward, _PATCHED, True)
     WanTransformerBlock.forward = _mk_ffn_block_forward
     logger.info(
-        "Applied TPU patch: %s (mode=%s, replace=%s, %s).",
+        "Applied TPU patch: %s (replace=%s, %s).",
         WAN_MK_FFN_ENV,
-        mode,
         replace_weights,
         cfg,
     )
