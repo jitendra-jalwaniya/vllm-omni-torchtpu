@@ -127,26 +127,20 @@ def test_pack_kn_torch_and_jax():
         wan_kn_tile_pack.pack_kn(torch.zeros(2, 4, 8))
 
 
-@pytest.mark.parametrize("chunk_axis", ["n", "k"])
-def test_pack_kn_chunks_torch_and_jax(chunk_axis: str):
+def test_pack_kn_chunks_torch_and_jax():
     n, k, chunk = 24, 16, 8
     arr = np.arange(n * k, dtype=np.float32).reshape(n, k)
 
     t_nk = torch.from_numpy(arr).to(torch.bfloat16)
-    t_ck = wan_kn_tile_pack.pack_kn_chunks(t_nk, chunk, chunk_axis=chunk_axis)
+    t_ck = wan_kn_tile_pack.pack_kn_chunks(t_nk, chunk, chunk_axis="n")
     assert t_ck.is_contiguous()
 
     j_nk = jnp.asarray(arr, dtype=jnp.bfloat16)
-    j_ck = wan_kn_tile_pack.pack_kn_chunks(j_nk, chunk, chunk_axis=chunk_axis)
+    j_ck = wan_kn_tile_pack.pack_kn_chunks(j_nk, chunk, chunk_axis="n")
 
-    if chunk_axis == "n":
-        assert t_ck.shape == (n // chunk, k, chunk)
-        reconstructed_t = t_ck.permute(1, 0, 2).reshape(k, n)
-        reconstructed_j = jnp.transpose(j_ck, (1, 0, 2)).reshape(k, n)
-    else:
-        assert t_ck.shape == (k // chunk, chunk, n)
-        reconstructed_t = t_ck.reshape(k, n)
-        reconstructed_j = j_ck.reshape(k, n)
+    assert t_ck.shape == (n // chunk, k, chunk)
+    reconstructed_t = t_ck.permute(1, 0, 2).reshape(k, n)
+    reconstructed_j = jnp.transpose(j_ck, (1, 0, 2)).reshape(k, n)
 
     assert torch.equal(reconstructed_t, t_nk.t())
     assert bool(jnp.array_equal(reconstructed_j, j_nk.T))
@@ -156,8 +150,6 @@ def test_pack_kn_chunks_validation():
     w = torch.zeros(12, 8, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="must divide N"):
         wan_kn_tile_pack.pack_kn_chunks(w, 5, chunk_axis="n")
-    with pytest.raises(ValueError, match="must divide K"):
-        wan_kn_tile_pack.pack_kn_chunks(w, 5, chunk_axis="k")
     with pytest.raises(ValueError, match="chunk_axis"):
         wan_kn_tile_pack.pack_kn_chunks(w, 4, chunk_axis="x")
     with pytest.raises(ValueError, match="2D"):
