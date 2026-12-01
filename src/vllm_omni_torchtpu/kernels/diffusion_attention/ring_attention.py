@@ -353,9 +353,7 @@ def ring_fixed_m_operands_from_stats(
     else:
         gathered = stats[:, None, :, :]
 
-    from vllm_omni_torchtpu.patches.wan_hlo_glue import (
-        wan_ring_packed_stats_ar_enabled,
-    )
+    from vllm_omni_torchtpu.patches.wan_hlo_glue import wan_hlo_glue_enabled
 
     k_sum_ring = gathered[:, :, :, :head_dim].sum(axis=1)
     k_mean_local = k_sum_ring / float(kv_seq_len)
@@ -366,7 +364,7 @@ def ring_fixed_m_operands_from_stats(
     k_sq_max_local = gathered[:, :, :, head_dim + 1].max(axis=(0, 1))
     v_abs_max_local = gathered[:, :, :, head_dim + 2].max(axis=(0, 1))
 
-    if wan_ring_packed_stats_ar_enabled() and lax.axis_size(ring_axis) == 2:
+    if wan_hlo_glue_enabled() and lax.axis_size(ring_axis) == 2:
         k_flat = k_mean_local.reshape(-1)
         n_k = k_flat.shape[0]
         n_u = qn_max.shape[0]
