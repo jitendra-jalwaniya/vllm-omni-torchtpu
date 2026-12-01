@@ -901,12 +901,7 @@ def _patch_umt5_pretok_opt() -> bool:
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        batch_env = os.environ.get("VLLM_OMNI_TPU_WAN_BATCH_TEXT_ENCODE", "")
-        if (
-            not _flag_enabled(WAN_UMT5_PRETOK_OPT_ENV, default_env=WAN_E2_GAPS_OPT_ENV)
-            or batch_env.strip().lower() in ("1", "true", "yes", "on")
-            or "wan_batch_text_encode" in getattr(orig_encode, "__module__", "")
-        ):
+        if not _flag_enabled(WAN_UMT5_PRETOK_OPT_ENV, default_env=WAN_E2_GAPS_OPT_ENV):
             return orig_encode(
                 self,
                 prompt,

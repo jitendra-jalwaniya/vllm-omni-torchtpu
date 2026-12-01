@@ -190,7 +190,6 @@ def test_umt5_pretok_opt_call_order_and_bit_exact(
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 
     monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV, "1")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_BATCH_TEXT_ENCODE", raising=False)
     assert wan_nondit_dispatch._patch_umt5_pretok_opt() is True
 
     events: list[str] = []
@@ -602,7 +601,6 @@ def test_pretok_sets_mask_meta_and_skips_sdpa_d2h_fallback(
 
     monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_MASK_OPT_ENV, "1")
     monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV, "1")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_BATCH_TEXT_ENCODE", raising=False)
     assert wan_nondit_dispatch._patch_umt5_no_d2h_mask() is True
     assert wan_nondit_dispatch._patch_umt5_pretok_opt() is True
 
@@ -666,7 +664,6 @@ def test_umt5_cfg_branch_only_encoding_and_guards(
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 
     monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_BATCH_TEXT_ENCODE", raising=False)
     assert wan_nondit_dispatch._patch_umt5_pretok_opt() is True
 
     calls: list[str] = []

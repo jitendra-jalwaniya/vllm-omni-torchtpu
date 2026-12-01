@@ -170,19 +170,15 @@ def apply_omni_model_specific_patches() -> None:
     except Exception as exc:  # pragma: no cover - optional megakernel hook
         logger.warning("Skipping Wan MK-QKV patch due to import/init error: %s", exc)
     _patch_wan_fused_norm_adaln()
-    # Opt-in cross-attention subblock, batch text encode, and non-DiT/HLO glue:
+    # Opt-in cross-attention subblock and non-DiT/HLO glue hooks (default OFF):
     from vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock import (
         patch_wan_cross_attn_subblock,
-    )
-    from vllm_omni_torchtpu.patches.wan_batch_text_encode import (
-        patch_wan_batch_text_encode,
     )
     from vllm_omni_torchtpu.patches.wan_hlo_glue import patch_wan_hlo_glue
     from vllm_omni_torchtpu.patches.wan_nondit_dispatch import (
         patch_wan_nondit_dispatch,
     )
 
-    patch_wan_batch_text_encode()
     patch_wan_nondit_dispatch()
     patch_wan_hlo_glue()
     patch_wan_cross_attn_subblock()
