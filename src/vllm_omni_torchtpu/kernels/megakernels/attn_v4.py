@@ -76,7 +76,6 @@ ATTN_V4_FIXED_BKV_COMPUTE_ENV = "VLLM_OMNI_TPU_ATTN_V4_FIXED_BKV_COMPUTE"
 ATTN_V4_SUB_Q_ENV = "VLLM_OMNI_TPU_ATTN_V4_SUB_Q"
 ATTN_V4_BKV_COMPUTE_IN_ENV = "VLLM_OMNI_TPU_ATTN_V4_BKV_COMPUTE_IN"
 ATTN_V4_PERSISTENT_ENV = "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT"
-ATTN_V4_REMOTE_CHUNKS_ENV = "VLLM_OMNI_TPU_ATTN_V4_REMOTE_CHUNKS"
 ATTN_V4_FAST_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_V4_FAST_BARRIER"
 ATTN_V4_REV_D2D_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D"
 ATTN_V4_REV_D2D_T_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_T"
@@ -180,7 +179,6 @@ class _V4KernelConfig:
     fixed_bkv_compute: int
     sub_q: int
     bkv_compute_in: int
-    remote_chunks: int
     fast_barrier: bool
     db_q_out: bool
     rev_d2d_safe_barrier: bool
@@ -254,7 +252,6 @@ def _resolve_v4_config(
     fixed_bkv_compute: int | None = None,
     sub_q: int | None = None,
     bkv_compute_in: int | None = None,
-    remote_chunks: int | None = None,
     fast_barrier: bool | None = None,
     db_q_out: bool | None = None,
     rev_d2d_safe_barrier: bool | None = None,
@@ -273,11 +270,6 @@ def _resolve_v4_config(
     )
     if req_in > 0 and req_in % NUM_SUBLANES != 0:
         raise ValueError(f"bkv_compute_in={req_in} must be divisible by {NUM_SUBLANES}")
-    req_chunks = (
-        _env_int(ATTN_V4_REMOTE_CHUNKS_ENV, 0)
-        if remote_chunks is None
-        else int(remote_chunks)
-    )
     return _V4KernelConfig(
         inline_tail=(
             _env_flag(ATTN_V4_INLINE_TAIL_ENV, True)
@@ -295,7 +287,6 @@ def _resolve_v4_config(
         fixed_bkv_compute=_resolve_bkv_compute(bkv, req_fixed),
         sub_q=req_sub_q,
         bkv_compute_in=req_in,
-        remote_chunks=max(0, req_chunks),
         fast_barrier=(
             _env_flag(ATTN_V4_FAST_BARRIER_ENV, True)
             if fast_barrier is None
@@ -727,22 +718,16 @@ def persistent_ring_flash_attention_uly_split_v4(
         k_tail = v_tail = None
         pad_tail = 0
 
-    req_chunks = cfg.remote_chunks
-    if req_chunks <= 0:
-        if num_kv_heads >= 5:
-            head_chunks: tuple[tuple[int, int], ...] = (
-                (0, 1),
-                (1, 4),
-                (4, num_kv_heads),
-            )
-        elif num_kv_heads >= 2:
-            head_chunks = ((0, 1), (1, num_kv_heads))
-        else:
-            head_chunks = ((0, num_kv_heads),)
+    if num_kv_heads >= 5:
+        head_chunks: tuple[tuple[int, int], ...] = (
+            (0, 1),
+            (1, 4),
+            (4, num_kv_heads),
+        )
+    elif num_kv_heads >= 2:
+        head_chunks = ((0, 1), (1, num_kv_heads))
     else:
-        n_c = math.gcd(num_kv_heads, req_chunks)
-        hpc = num_kv_heads // n_c
-        head_chunks = tuple((c * hpc, (c + 1) * hpc) for c in range(n_c))
+        head_chunks = ((0, num_kv_heads),)
     n_chunks = len(head_chunks)
 
     tiles_per_q_head_pair = q_heads_per_kv_head * q_tiles

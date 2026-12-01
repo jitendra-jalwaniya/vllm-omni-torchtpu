@@ -247,7 +247,6 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
         fixed_bkv_compute=cfg_kwargs["fixed_bkv_compute"],
         sub_q=cfg_kwargs["sub_q"],
         bkv_compute_in=cfg_kwargs.get("bkv_compute_in", 0),
-        remote_chunks=1,
         fast_barrier=True,
         db_q_out=True,
         rev_d2d_safe_barrier=True,
