@@ -1086,7 +1086,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
     fuse_final_norm: bool,
     weights_kn: bool = True,
 ) -> Any:
-    """Single-``jax_op`` Track D: ring attention + ``MK-OPROJ-REVA2A`` (no ``out_ring`` boundary)."""
+    """One ``jax_op``: ring attention + ``MK-OPROJ-REVA2A`` (no ``out_ring`` output)."""
     from torch_tpu._internal import pallas as torch_pallas
 
     from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
@@ -1311,7 +1311,7 @@ def _mk_qkv_attn_reva2a_op(
     qkv_weights_kn: bool,
     o1_weights_kn: bool,
 ) -> Any:
-    """Single-``jax_op`` Track C+A+D: ``qkv_rope_d2d`` + ``ring_attn`` + ``oproj_reva2a``."""
+    """One ``jax_op``: ``qkv_rope_d2d`` + ``ring_attn`` + ``oproj_reva2a``."""
     import inspect
     from torch_tpu._internal import pallas as torch_pallas
 
@@ -1584,7 +1584,7 @@ def _can_use_xattn_chain(
 
 
 def patch_wan_mk_oproj_xattn() -> None:
-    """Install opt-in Track D megakernel hook on ``WanTransformerBlock``."""
+    """Install the opt-in output-projection hook on ``WanTransformerBlock``."""
     use_chain = wan_mk_xattn_chain_enabled()
     use_to_out_res2 = wan_mk_to_out_res2_enabled()
     use_reva2a = wan_mk_oproj_reva2a_enabled()

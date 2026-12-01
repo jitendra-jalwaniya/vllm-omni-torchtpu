@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU & TPU unit tests for Track D (MK-OPROJ-REVA2A and composition guards)."""
+"""CPU & TPU unit tests for MK-OPROJ-REVA2A and its composition guards."""
 
 from __future__ import annotations
 

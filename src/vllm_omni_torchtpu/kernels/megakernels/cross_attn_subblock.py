@@ -416,7 +416,7 @@ def _resolve_linear_kn_and_bias(
             return None
         return w, bias, True
 
-    # Trigger lazy (K,N) packing only when Track B2/B3 already wrapped linear.forward
+    # Trigger lazy (K,N) packing only when WAN_KN_PACK already wrapped linear.forward
     # OR when VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN=1 is explicitly enabled.
     if getattr(linear.forward, _KN_WRAP_FLAG, False) or _pack_kn_requested():
         try:
@@ -722,7 +722,7 @@ def _install_subblock(block: Any) -> None:
 
 
 def patch_wan_cross_attn_subblock() -> None:
-    """Install opt-in Track E2 single-``jax_op`` cross-attention sub-block."""
+    """Install the opt-in single-``jax_op`` cross-attention sub-block."""
     if not wan_mk_cross_attn_enabled():
         return
     ln2_mode = _resolve_ln2_mode()
