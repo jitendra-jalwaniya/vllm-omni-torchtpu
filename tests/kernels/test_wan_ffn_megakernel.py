@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for Track B (wan_kn_tile_pack, ffn_nouter_v2, wan_ffn_megakernel)."""
+"""CPU unit tests for wan_kn_tile_pack, ffn_nouter_v2, and wan_ffn_megakernel."""
 
 from __future__ import annotations
 
@@ -74,29 +74,6 @@ def _import_wan_ffn_megakernel() -> Any:
     return wan_ffn_megakernel
 
 
-class _FakeTpuTensor(torch.Tensor):
-    """CPU-backed ``torch.Tensor`` subclass reporting ``device.type == 'tpu'``."""
-
-    @staticmethod
-    def __new__(cls, data: torch.Tensor) -> _FakeTpuTensor:
-        return torch.Tensor._make_subclass(cls, data, require_grad=False)
-
-    @property
-    def device(self) -> Any:  # type: ignore[override]
-        return types.SimpleNamespace(type="tpu")
-
-    @classmethod
-    def __torch_function__(cls, func, types_, args=(), kwargs=None):
-        def _unwrap(v: Any) -> Any:
-            if isinstance(v, _FakeTpuTensor):
-                return v.as_subclass(torch.Tensor)
-            return v
-
-        u_args = tuple(_unwrap(a) for a in args)
-        u_kwargs = {k: _unwrap(v) for k, v in (kwargs or {}).items()}
-        return func(*u_args, **u_kwargs)
-
-
 def _bf16_jax(rng: np.random.Generator, shape: tuple[int, ...], scale: float = 1.0):
     return jnp.asarray(
         rng.standard_normal(shape, dtype=np.float32) * scale, dtype=jnp.bfloat16
@@ -127,26 +104,20 @@ def test_pack_kn_torch_and_jax():
         wan_kn_tile_pack.pack_kn(torch.zeros(2, 4, 8))
 
 
-@pytest.mark.parametrize("chunk_axis", ["n", "k"])
-def test_pack_kn_chunks_torch_and_jax(chunk_axis: str):
+def test_pack_kn_chunks_torch_and_jax():
     n, k, chunk = 24, 16, 8
     arr = np.arange(n * k, dtype=np.float32).reshape(n, k)
 
     t_nk = torch.from_numpy(arr).to(torch.bfloat16)
-    t_ck = wan_kn_tile_pack.pack_kn_chunks(t_nk, chunk, chunk_axis=chunk_axis)
+    t_ck = wan_kn_tile_pack.pack_kn_chunks(t_nk, chunk, chunk_axis="n")
     assert t_ck.is_contiguous()
 
     j_nk = jnp.asarray(arr, dtype=jnp.bfloat16)
-    j_ck = wan_kn_tile_pack.pack_kn_chunks(j_nk, chunk, chunk_axis=chunk_axis)
+    j_ck = wan_kn_tile_pack.pack_kn_chunks(j_nk, chunk, chunk_axis="n")
 
-    if chunk_axis == "n":
-        assert t_ck.shape == (n // chunk, k, chunk)
-        reconstructed_t = t_ck.permute(1, 0, 2).reshape(k, n)
-        reconstructed_j = jnp.transpose(j_ck, (1, 0, 2)).reshape(k, n)
-    else:
-        assert t_ck.shape == (k // chunk, chunk, n)
-        reconstructed_t = t_ck.reshape(k, n)
-        reconstructed_j = j_ck.reshape(k, n)
+    assert t_ck.shape == (n // chunk, k, chunk)
+    reconstructed_t = t_ck.permute(1, 0, 2).reshape(k, n)
+    reconstructed_j = jnp.transpose(j_ck, (1, 0, 2)).reshape(k, n)
 
     assert torch.equal(reconstructed_t, t_nk.t())
     assert bool(jnp.array_equal(reconstructed_j, j_nk.T))
@@ -156,8 +127,6 @@ def test_pack_kn_chunks_validation():
     w = torch.zeros(12, 8, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="must divide N"):
         wan_kn_tile_pack.pack_kn_chunks(w, 5, chunk_axis="n")
-    with pytest.raises(ValueError, match="must divide K"):
-        wan_kn_tile_pack.pack_kn_chunks(w, 5, chunk_axis="k")
     with pytest.raises(ValueError, match="chunk_axis"):
         wan_kn_tile_pack.pack_kn_chunks(w, 4, chunk_axis="x")
     with pytest.raises(ValueError, match="2D"):
@@ -293,7 +262,7 @@ def test_wan_ffn_dn_v2_bf16_and_f32_gate_bit_exact(chunk_packed: bool, batch: in
     acc_f32 = _tiled_dot_f32(g, w_kn, cfg.bk_dn)
     lin_bf16 = acc_f32.astype(jnp.bfloat16) + b_dn[None, None, :]
 
-    # Case 1: BF16 gate (exact TorchTPU module_1517 graph: bf16 mul -> bf16 add).
+    # Case 1: BF16 gate (matches native TorchTPU graph: bf16 mul -> bf16 add).
     gate_bf16 = _bf16_jax(rng, (batch, 1, dim), scale=0.7)
     ref_bf16 = x_res + lin_bf16 * gate_bf16
     ref_wrong_f32 = (
@@ -378,11 +347,10 @@ def test_wan_ffn_dn_v2_jaxpr_epilogue_dtypes():
     assert adds_f32 == [f32_dt] + [bf16_dt, f32_dt] * 4
 
 
-@pytest.mark.parametrize("hybrid_xla_up", [False, True])
-def test_wan_ffn_nouter_v2_end_to_end_interpret(hybrid_xla_up: bool):
+def test_wan_ffn_nouter_v2_end_to_end_interpret():
     rng = np.random.default_rng(7)
     seq_len, dim, ffn_dim = 256, 256, 256
-    cfg = _small_cfg(bk_up=128, bk_dn=128, hybrid_xla_up=hybrid_xla_up)
+    cfg = _small_cfg(bk_up=128, bk_dn=128, hybrid_xla_up=True)
 
     x = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
     scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
@@ -393,11 +361,7 @@ def test_wan_ffn_nouter_v2_end_to_end_interpret(hybrid_xla_up: bool):
     wd_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
     bd = _bf16_jax(rng, (dim,), scale=0.1)
 
-    wu_in = (
-        wan_kn_tile_pack.pack_kn(wu_nk)
-        if hybrid_xla_up
-        else wan_kn_tile_pack.pack_kn_chunks(wu_nk, cfg.bn_up, chunk_axis="n")
-    )
+    wu_in = wan_kn_tile_pack.pack_kn(wu_nk)
     wd_in = wan_kn_tile_pack.pack_kn_chunks(wd_nk, cfg.bn_dn, chunk_axis="n")
 
     out = ffn_nouter_v2.wan_ffn_nouter_v2(
@@ -439,7 +403,7 @@ def test_wan_ffn_nouter_v2_end_to_end_interpret(hybrid_xla_up: bool):
     assert cos > 0.99995
 
 
-@pytest.mark.parametrize("impl", ["tanh", "logistic", "exp2"])
+@pytest.mark.parametrize("impl", ["tanh", "logistic"])
 def test_exact_gelu_f32_edge_cases(impl: str):
     xs = jnp.asarray(
         [
@@ -815,248 +779,6 @@ def test_check_cfg_fuse_norm_validation():
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_to_out_linear():
-    mod = _import_wan_ffn_megakernel()
-    lin = torch.nn.Linear(8, 8, dtype=torch.bfloat16)
-    assert mod._resolve_to_out_linear(lin) is lin
-    assert mod._resolve_to_out_linear(torch.nn.ModuleList([lin])) is lin
-    assert mod._resolve_to_out_linear(torch.nn.ModuleList()) is None
-    assert mod._resolve_to_out_linear([lin]) is lin
-    assert mod._resolve_to_out_linear((lin,)) is lin
-    assert mod._resolve_to_out_linear([]) is None
-    assert mod._resolve_to_out_linear(None) is None
-
-
-def test_resolve_kn_targets_and_auto_exclusions(monkeypatch: pytest.MonkeyPatch):
-    mod = _import_wan_ffn_megakernel()
-    for k in (
-        "VLLM_OMNI_TPU_WAN_MK_FFN",
-        "VLLM_OMNI_TPU_WAN_MK_QKV",
-        "VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN",
-        "VLLM_OMNI_TPU_WAN_MK_OPROJ_REVA2A",
-        "VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN",
-        "VLLM_OMNI_TPU_WAN_MK_TO_OUT_RES2",
-    ):
-        monkeypatch.delenv(k, raising=False)
-
-    all_str = "qkv,ffn_up,ffn_dn,to_out1,cross_q,to_out2"
-    assert mod._resolve_kn_targets(all_str) == {
-        "qkv",
-        "ffn_up",
-        "ffn_dn",
-        "to_out1",
-        "cross_q",
-        "to_out2",
-    }
-
-    with pytest.raises(ValueError, match="crossq"):
-        mod._resolve_kn_targets("ffn_up,crossq")
-
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_QKV", "1")
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN", "1")
-    # MK_OPROJ_XATTN alone keeps cross_q & to_out2 enabled (Track D calls attn2).
-    assert mod._resolve_kn_targets(all_str) == {
-        "ffn_up",
-        "ffn_dn",
-        "cross_q",
-        "to_out2",
-    }
-
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN", "1")
-    assert mod._resolve_kn_targets(all_str) == {"cross_q", "to_out2"}
-
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_TO_OUT_RES2", "1")
-    assert mod._resolve_kn_targets(all_str) == {"cross_q"}
-
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_TO_OUT_RES2")
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN", "1")
-    assert mod._resolve_kn_targets(all_str) == set()
-
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN")
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_OPROJ_REVA2A", "1")
-    assert "to_out1" not in mod._resolve_kn_targets("to_out1")
-
-
-def test_wrap_kn_linear_tpu_orig_forward_both_orders_and_double_wrap(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    mod = _import_wan_ffn_megakernel()
-    calls: list[str] = []
-
-    def _fake_op(*, has_bias: bool):
-        def _run(x, w_kn, b=None):
-            calls.append(f"jax_op:{has_bias}")
-            out = torch.matmul(x, w_kn)
-            return out + b if b is not None else out
-
-        return _run
-
-    monkeypatch.setattr(mod, "_wan_kn_linear_op", _fake_op)
-
-    # Order B: fence installed _tpu_orig_forward BEFORE _wrap_kn_linear.
-    to_q = torch.nn.Linear(16, 16, bias=True, dtype=torch.bfloat16)
-    orig = to_q.forward
-    to_q._tpu_orig_forward = orig  # type: ignore[attr-defined]
-    to_q.forward = lambda x: orig(x)  # type: ignore[method-assign]
-
-    assert mod._wrap_kn_linear(to_q, replace_weights=False, method="jax_op") is True
-    x_cpu = torch.randn(1, 128, 16, dtype=torch.bfloat16)
-    expected = orig(x_cpu)
-    out = to_q._tpu_orig_forward(_FakeTpuTensor(x_cpu))  # type: ignore[attr-defined]
-    assert calls == ["jax_op:True"]
-    torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)
-
-    # Order A: _wrap_kn_linear first, then fence copies _tpu_orig_forward.
-    to_q2 = torch.nn.Linear(16, 16, bias=True, dtype=torch.bfloat16)
-    assert mod._wrap_kn_linear(to_q2, replace_weights=False, method="jax_op") is True
-    saved_kn = to_q2.forward
-    to_q2._tpu_orig_forward = saved_kn  # type: ignore[attr-defined]
-    to_q2.forward = lambda x: saved_kn(x)  # type: ignore[method-assign]
-    # Re-wrapping after fence must be a no-op (double-wrap guard).
-    assert mod._wrap_kn_linear(to_q2, replace_weights=False, method="jax_op") is False
-    out2 = to_q2._tpu_orig_forward(_FakeTpuTensor(x_cpu))  # type: ignore[attr-defined]
-    assert len(calls) == 2
-    assert out2.shape == (1, 128, 16)
-
-
-def test_wrap_kn_linear_alignment_guard_and_released_weight_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    mod = _import_wan_ffn_megakernel()
-    op_calls = 0
-
-    def _fake_op(*, has_bias: bool):
-        def _run(x, w_kn, b=None):
-            nonlocal op_calls
-            op_calls += 1
-            out = torch.matmul(x, w_kn)
-            return out + b if b is not None else out
-
-        return _run
-
-    monkeypatch.setattr(mod, "_wan_kn_linear_op", _fake_op)
-
-    lin = torch.nn.Linear(16, 16, bias=True, dtype=torch.bfloat16)
-    orig_w = lin.weight.detach().clone()
-    orig_b = lin.bias.detach().clone()
-    assert mod._wrap_kn_linear(lin, replace_weights=False, method="jax_op") is True
-
-    # Unaligned S=18900 (18900 % 128 == 84) must fall back BEFORE packing.
-    x_unaligned = torch.randn(1, 130, 16, dtype=torch.bfloat16)
-    out_u = lin(_FakeTpuTensor(x_unaligned))
-    assert op_calls == 0
-    assert not hasattr(lin, wan_kn_tile_pack._PACKED_2D_ATTR)
-    torch.testing.assert_close(
-        out_u, torch.nn.functional.linear(x_unaligned, orig_w, orig_b)
-    )
-
-    # Aligned S=128 triggers KN path.
-    x_aligned = torch.randn(1, 128, 16, dtype=torch.bfloat16)
-    _ = lin(_FakeTpuTensor(x_aligned))
-    assert op_calls == 1
-
-    # Simulate replace=True having released lin.weight to an empty sentinel.
-    cached_key, cached_w_kn = getattr(lin, wan_kn_tile_pack._PACKED_2D_ATTR)
-    sentinel = torch.nn.Parameter(
-        torch.empty(0, dtype=torch.bfloat16), requires_grad=False
-    )
-    lin._parameters["weight"] = sentinel
-    object.__setattr__(lin, wan_kn_tile_pack._PACKED_2D_ATTR, (sentinel, cached_w_kn))
-
-    # Subsequent unaligned call still succeeds using cached w_kn.t().
-    out_mixed = lin(_FakeTpuTensor(x_unaligned))
-    assert op_calls == 1
-    assert torch.equal(
-        out_mixed, torch.nn.functional.linear(x_unaligned, orig_w, orig_b)
-    )
-
-
-@pytest.mark.parametrize("method", ["jax_op", "matmul"])
-@pytest.mark.parametrize("return_bias", [False, True])
-@pytest.mark.parametrize("skip_bias_add", [False, True])
-def test_wrap_kn_linear_methods_and_bias_contracts(
-    monkeypatch: pytest.MonkeyPatch,
-    method: str,
-    return_bias: bool,
-    skip_bias_add: bool,
-):
-    mod = _import_wan_ffn_megakernel()
-
-    def _fake_op(*, has_bias: bool):
-        def _run(x, w_kn, b=None):
-            out = torch.matmul(x, w_kn)
-            return out + b if has_bias else out
-
-        return _run
-
-    monkeypatch.setattr(mod, "_wan_kn_linear_op", _fake_op)
-
-    lin = torch.nn.Linear(16, 16, bias=True, dtype=torch.bfloat16)
-    lin.return_bias = return_bias  # type: ignore[attr-defined]
-    lin.skip_bias_add = skip_bias_add  # type: ignore[attr-defined]
-    assert mod._wrap_kn_linear(lin, replace_weights=False, method=method) is True
-
-    x = torch.randn(1, 128, 16, dtype=torch.bfloat16)
-    res = lin(_FakeTpuTensor(x))
-    ref_no_b = torch.matmul(x, lin.weight.detach().t())
-    ref = ref_no_b if skip_bias_add else ref_no_b + lin.bias.detach()
-
-    if return_bias:
-        out, out_bias = res
-        assert torch.equal(out, ref)
-        if skip_bias_add:
-            assert out_bias is lin.bias
-        else:
-            assert out_bias is None
-    else:
-        assert torch.equal(res, ref)
-
-
-def test_wrap_kn_linear_skips_unsupported_modules():
-    mod = _import_wan_ffn_megakernel()
-    assert mod._wrap_kn_linear(None, replace_weights=False) is False
-
-    fp32_lin = torch.nn.Linear(8, 8, dtype=torch.float32)
-    assert mod._wrap_kn_linear(fp32_lin, replace_weights=False) is False
-
-    tp_lin = torch.nn.Linear(8, 8, dtype=torch.bfloat16)
-    tp_lin.tp_size = 2  # type: ignore[attr-defined]
-    assert mod._wrap_kn_linear(tp_lin, replace_weights=False) is False
-
-    q_lin = torch.nn.Linear(8, 8, dtype=torch.bfloat16)
-
-    class _FakeFp8QuantMethod:
-        pass
-
-    q_lin.quant_method = _FakeFp8QuantMethod()  # type: ignore[attr-defined]
-    assert mod._wrap_kn_linear(q_lin, replace_weights=False) is False
-
-
-def test_install_kn_targets_direct_and_modulelist_to_out():
-    mod = _import_wan_ffn_megakernel()
-
-    def _mk_lin():
-        return torch.nn.Linear(8, 8, dtype=torch.bfloat16)
-
-    block = types.SimpleNamespace(
-        attn1=types.SimpleNamespace(to_qkv=_mk_lin(), to_out=_mk_lin()),
-        attn2=types.SimpleNamespace(
-            to_q=_mk_lin(), to_out=torch.nn.ModuleList([_mk_lin()])
-        ),
-        ffn=types.SimpleNamespace(
-            net_0=types.SimpleNamespace(proj=_mk_lin()), net_2=_mk_lin()
-        ),
-    )
-    wrapped = mod._install_kn_targets(
-        block,
-        {"qkv", "ffn_up", "ffn_dn", "to_out1", "cross_q", "to_out2"},
-        replace_weights=False,
-        method="jax_op",
-    )
-    assert wrapped == ["qkv", "ffn_up", "ffn_dn", "to_out1", "cross_q", "to_out2"]
-    assert getattr(block, mod._KN_INSTALLED) is True
-
-
 def test_pending_ffn_contract():
     mod = _import_wan_ffn_megakernel()
     x = torch.ones(1, 4, 8, dtype=torch.bfloat16)
@@ -1077,27 +799,6 @@ def test_pending_ffn_contract():
 
 def test_default_off_patches_are_noop(monkeypatch: pytest.MonkeyPatch):
     mod = _import_wan_ffn_megakernel()
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_KN_PACK", raising=False)
     monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN", raising=False)
-    # Neither should attempt to import vllm_omni when disabled.
-    mod.patch_wan_kn_linear_pack()
+    # Should not attempt to import vllm_omni when disabled.
     mod.patch_wan_ffn_megakernel()
-
-
-def test_patch_wan_kn_linear_pack_rejects_bad_method(monkeypatch: pytest.MonkeyPatch):
-    mod = _import_wan_ffn_megakernel()
-    fake_pkg = types.ModuleType("vllm_omni.diffusion.models.wan2_2.wan2_2_transformer")
-
-    class _FakeBlock:
-        def forward(self, x):
-            return x
-
-    fake_pkg.WanTransformerBlock = _FakeBlock  # type: ignore[attr-defined]
-    monkeypatch.setitem(
-        sys.modules, "vllm_omni.diffusion.models.wan2_2.wan2_2_transformer", fake_pkg
-    )
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_KN_PACK", "1")
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_KN_PACK_TARGETS", "ffn_up")
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_KN_PACK_METHOD", "invalid")
-    with pytest.raises(ValueError, match="METHOD"):
-        mod.patch_wan_kn_linear_pack()

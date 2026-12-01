@@ -82,8 +82,6 @@ def pack_kn_chunks(weight: Any, chunk: int, *, chunk_axis: str) -> Any:
 
     chunk_axis="n": chunks of the output dim, ``(N / chunk, K, chunk)``
       (e.g. the FFN up-projection streamed over ``ffn_dim``).
-    chunk_axis="k": chunks of the contracting dim, ``(K / chunk, chunk, N)``
-      (e.g. the FFN down-projection streamed over ``ffn_dim``).
 
     Works on jax arrays and torch tensors.
     """
@@ -101,13 +99,8 @@ def pack_kn_chunks(weight: Any, chunk: int, *, chunk_axis: str) -> Any:
         # (N, K) -> (N / chunk, chunk, K) -> (N / chunk, K, chunk)
         packed = weight.reshape(n // chunk, chunk, k)
         packed = packed.permute(0, 2, 1) if is_torch else packed.transpose(0, 2, 1)
-    elif chunk_axis == "k":
-        if k % chunk:
-            raise ValueError(f"chunk={chunk} must divide K={k}.")
-        # (N, K) -> (K, N) -> (K / chunk, chunk, N)
-        packed = (weight.t() if is_torch else weight.T).reshape(k // chunk, chunk, n)
     else:
-        raise ValueError(f"chunk_axis must be 'n' or 'k', got {chunk_axis!r}.")
+        raise ValueError(f"chunk_axis must be 'n', got {chunk_axis!r}.")
     return packed.contiguous() if is_torch else packed.copy()
 
 
