@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import dataclass
 from typing import Any
 
 import jax
@@ -69,13 +68,6 @@ ATTN_PRESCALE_ENV = "VLLM_OMNI_TPU_ATTN_PRESCALE"
 NUM_LANES = 128
 
 ATTN_V4_ENV = "VLLM_OMNI_TPU_ATTN_V4"
-ATTN_V4_INLINE_TAIL_ENV = "VLLM_OMNI_TPU_ATTN_V4_INLINE_TAIL"
-ATTN_V4_ROLL_INNER_ENV = "VLLM_OMNI_TPU_ATTN_V4_ROLL_INNER"
-ATTN_V4_SUB_Q_ENV = "VLLM_OMNI_TPU_ATTN_V4_SUB_Q"
-ATTN_V4_PERSISTENT_ENV = "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT"
-ATTN_V4_FAST_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_V4_FAST_BARRIER"
-ATTN_V4_DB_Q_OUT_ENV = "VLLM_OMNI_TPU_ATTN_V4_DB_Q_OUT"
-ATTN_V4_BLOCK_KV_ENV = "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV"
 
 # 8 x 2304 = 18432 = 9 x 2048: WAN 2.2 720p (s_local=18944) keeps the exact same
 # main/tail split with one fewer KV block per Ulysses shard, which removes one
@@ -123,18 +115,11 @@ def _pad_and_concat_tails(
     return k_tail, v_tail, tot_tail, pad_tail
 
 
-def _ring_barrier(
-    ring_axis: str,
-    peer: Any,
-    bsem: Any = None,
-) -> None:
+def _ring_barrier(ring_axis: str, peer: Any) -> None:
     """Barrier across ring=2 peers before/after DMA."""
     barrier = pltpu.get_barrier_semaphore()
     pl.semaphore_signal(barrier, device_id={ring_axis: peer})
     pl.semaphore_wait(barrier)
-    if bsem is not None:
-        pl.semaphore_signal(bsem, device_id={ring_axis: peer})
-        pl.semaphore_wait(bsem)
 
 
 def _make_persistent_step_fn(run_one_q_tile_fn: Any) -> Any:
@@ -148,20 +133,6 @@ def _make_persistent_step_fn(run_one_q_tile_fn: Any) -> Any:
 
 def attn_v4_enabled() -> bool:
     return _env_flag(ATTN_V4_ENV, False)
-
-
-@dataclass(frozen=True)
-class _V4KernelConfig:
-    inline_tail: bool
-    roll_inner: bool
-    sub_q: int
-    fast_barrier: bool
-    db_q_out: bool
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    return int(raw) if raw else default
 
 
 def _maybe_override_block_kv(
@@ -180,7 +151,7 @@ def _maybe_override_block_kv(
     the VMEM-safe score tile size. Otherwise the original plan is returned.
     """
     orig = (bsizes, full_tiles, tail_lens)
-    req = _env_int(ATTN_V4_BLOCK_KV_ENV, DEFAULT_V4_BLOCK_KV)
+    req = DEFAULT_V4_BLOCK_KV
     if req <= 0 or req == bsizes.block_kv or req % NUM_LANES != 0:
         return orig
     if req * bsizes.block_q > _MAX_V4_SCORE_TILE:
@@ -194,50 +165,6 @@ def _maybe_override_block_kv(
         return orig
     del kv_seq_len, uly_size  # Same s_main => identical tail_lens.
     return BlockSizes(bsizes.block_q, req), new_full, tail_lens
-
-
-def _q_subtile_config(bq: int, sub_q: int) -> tuple[int, int]:
-    if sub_q <= 0 or sub_q >= bq:
-        return 1, bq
-    if bq % sub_q != 0:
-        raise ValueError(f"block_q={bq} must be divisible by sub_q={sub_q}")
-    if sub_q % NUM_LANES != 0:
-        raise ValueError(f"sub_q={sub_q} must be divisible by NUM_LANES={NUM_LANES}")
-    return bq // sub_q, sub_q
-
-
-def _resolve_v4_config(
-    *,
-    inline_tail: bool | None = None,
-    roll_inner: bool | None = None,
-    sub_q: int | None = None,
-    fast_barrier: bool | None = None,
-    db_q_out: bool | None = None,
-) -> _V4KernelConfig:
-    req_sub_q = _env_int(ATTN_V4_SUB_Q_ENV, 0) if sub_q is None else int(sub_q)
-    return _V4KernelConfig(
-        inline_tail=(
-            _env_flag(ATTN_V4_INLINE_TAIL_ENV, True)
-            if inline_tail is None
-            else bool(inline_tail)
-        ),
-        roll_inner=(
-            _env_flag(ATTN_V4_ROLL_INNER_ENV, False)
-            if roll_inner is None
-            else bool(roll_inner)
-        ),
-        sub_q=req_sub_q,
-        fast_barrier=(
-            _env_flag(ATTN_V4_FAST_BARRIER_ENV, True)
-            if fast_barrier is None
-            else bool(fast_barrier)
-        ),
-        db_q_out=(
-            _env_flag(ATTN_V4_DB_Q_OUT_ENV, True)
-            if db_q_out is None
-            else bool(db_q_out)
-        ),
-    )
 
 
 def _normalize_mk_for_kernel(
@@ -304,29 +231,9 @@ def _fixed_inner_step(
     return o_acc, l_acc
 
 
-def _run_fori(
-    lo: int,
-    hi: int,
-    body_fn: Any,
-    init_val: Any,
-    *,
-    unroll: bool | None = None,
-) -> Any:
+def _run_fori(lo: int, hi: int, body_fn: Any, init_val: Any) -> Any:
     """Module-level wrapper so ``lax.fori_loop`` passes PF108 cleanly."""
-    if unroll is None:
-        return lax.fori_loop(lo, hi, body_fn, init_val)
-    return lax.fori_loop(lo, hi, body_fn, init_val, unroll=unroll)
-
-
-def _read_sc(ref: Any, si: int, use_2d: bool) -> jax.Array:
-    return ref[...] if use_2d else ref[si]
-
-
-def _write_sc(ref: Any, si: int, val: jax.Array, use_2d: bool) -> None:
-    if use_2d:
-        ref[...] = val
-    else:
-        ref[si] = val
+    return lax.fori_loop(lo, hi, body_fn, init_val)
 
 
 def _compute_kv_block(
@@ -337,37 +244,21 @@ def _compute_kv_block(
     l_sc: Any,
     m_fixed: Any,
     *,
-    bq: int,
-    num_sq: int,
-    eff_sq: int,
     score_scale: float,
 ) -> None:
     """Computes one ``(bkv, D)`` K/V block with the fixed-m update."""
-    use_2d = num_sq == 1
-
-    def _q_slice(si: int) -> Any:
-        return q_buf[...] if use_2d else q_buf[pl.ds(si * eff_sq, eff_sq), :]
-
-    def _run_sub_fixed(si: int) -> None:
-        q_sub = _q_slice(si)
-        o_new, l_new = _fixed_inner_step(
-            q_sub,
-            k_buf[...],
-            v_buf[...],
-            _read_sc(o_sc, si, use_2d),
-            _read_sc(l_sc, si, use_2d),
-            m_fixed,
-            score_scale=score_scale,
-            valid_len=None,
-        )
-        _write_sc(o_sc, si, o_new, use_2d)
-        _write_sc(l_sc, si, l_new, use_2d)
-
-    def _run_fixed_all() -> None:
-        for si in range(num_sq):
-            _run_sub_fixed(si)
-
-    _run_fixed_all()
+    o_new, l_new = _fixed_inner_step(
+        q_buf[...],
+        k_buf[...],
+        v_buf[...],
+        o_sc[...],
+        l_sc[...],
+        m_fixed,
+        score_scale=score_scale,
+        valid_len=None,
+    )
+    o_sc[...] = o_new
+    l_sc[...] = l_new
 
 
 def _compute_tail_block(
@@ -379,100 +270,49 @@ def _compute_tail_block(
     m_fixed: Any,
     *,
     tot_tail: int,
-    bkv_fixed: int,
-    num_sq: int,
-    eff_sq: int,
+    bkv: int,
     score_scale: float,
-    cfg: _V4KernelConfig,
 ) -> None:
     """Computes the ragged Ulysses-tail K/V block inside ``kt_buf/vt_buf``."""
-    use_2d = num_sq == 1
+    full_t = tot_tail // bkv
+    rem_t = tot_tail % bkv
+    aligned_rem = (
+        ((rem_t + NUM_SUBLANES - 1) // NUM_SUBLANES) * NUM_SUBLANES if rem_t > 0 else 0
+    )
+    q_sub = q_buf[...]
+    o_acc = o_sc[...]
+    l_acc = l_sc[...]
 
-    def _tail_pass(bkv_c: int) -> None:
-        full_t = tot_tail // bkv_c
-        rem_t = tot_tail % bkv_c
-        aligned_rem = (
-            ((rem_t + NUM_SUBLANES - 1) // NUM_SUBLANES) * NUM_SUBLANES
-            if rem_t > 0
-            else 0
+    for t_idx in range(full_t):
+        sk = pl.ds(t_idx * bkv, bkv)
+        o_acc, l_acc = _fixed_inner_step(
+            q_sub,
+            kt_buf[sk, :],
+            vt_buf[sk, :],
+            o_acc,
+            l_acc,
+            m_fixed,
+            score_scale=score_scale,
+            valid_len=None,
         )
-        for si in range(num_sq):
-            q_sub = q_buf[...] if use_2d else q_buf[pl.ds(si * eff_sq, eff_sq), :]
-            o_acc = _read_sc(o_sc, si, use_2d)
-            l_acc = _read_sc(l_sc, si, use_2d)
 
-            if full_t == 1:
-                sk = pl.ds(0, bkv_c)
-                o_acc, l_acc = _fixed_inner_step(
-                    q_sub,
-                    kt_buf[sk, :],
-                    vt_buf[sk, :],
-                    o_acc,
-                    l_acc,
-                    m_fixed,
-                    score_scale=score_scale,
-                    valid_len=None,
-                )
-            elif full_t > 1:
-                if eff_sq <= 512:
+    if rem_t > 0:
+        start = full_t * bkv
+        sk = pl.ds(start, aligned_rem)
+        valid_len = None if rem_t == aligned_rem else rem_t
+        o_acc, l_acc = _fixed_inner_step(
+            q_sub,
+            kt_buf[sk, :],
+            vt_buf[sk, :],
+            o_acc,
+            l_acc,
+            m_fixed,
+            score_scale=score_scale,
+            valid_len=valid_len,
+        )
 
-                    def _t_fix(
-                        t_idx: Any,
-                        carry: tuple[jax.Array, jax.Array],
-                        _q: jax.Array = q_sub,
-                    ):
-                        sk = pl.ds(t_idx * bkv_c, bkv_c)
-                        return _fixed_inner_step(
-                            _q,
-                            kt_buf[sk, :],
-                            vt_buf[sk, :],
-                            carry[0],
-                            carry[1],
-                            m_fixed,
-                            score_scale=score_scale,
-                            valid_len=None,
-                        )
-
-                    o_acc, l_acc = _run_fori(
-                        0,
-                        full_t,
-                        _t_fix,
-                        (o_acc, l_acc),
-                        unroll=not cfg.roll_inner,
-                    )
-                else:
-                    for t_idx in range(full_t):
-                        sk = pl.ds(t_idx * bkv_c, bkv_c)
-                        o_acc, l_acc = _fixed_inner_step(
-                            q_sub,
-                            kt_buf[sk, :],
-                            vt_buf[sk, :],
-                            o_acc,
-                            l_acc,
-                            m_fixed,
-                            score_scale=score_scale,
-                            valid_len=None,
-                        )
-
-            if rem_t > 0:
-                start = full_t * bkv_c
-                sk = pl.ds(start, aligned_rem)
-                valid_len = None if rem_t == aligned_rem else rem_t
-                o_acc, l_acc = _fixed_inner_step(
-                    q_sub,
-                    kt_buf[sk, :],
-                    vt_buf[sk, :],
-                    o_acc,
-                    l_acc,
-                    m_fixed,
-                    score_scale=score_scale,
-                    valid_len=valid_len,
-                )
-
-            _write_sc(o_sc, si, o_acc, use_2d)
-            _write_sc(l_sc, si, l_acc, use_2d)
-
-    _tail_pass(bkv_fixed)
+    o_sc[...] = o_acc
+    l_sc[...] = l_acc
 
 
 def _plan_inline_tail(
@@ -481,13 +321,12 @@ def _plan_inline_tail(
     s_main: int,
     bkv: int,
     tail_lens: tuple[int, ...],
-    allow_inline: bool,
 ) -> tuple[bool, tuple[int, ...], int]:
     """Returns ``(use_inline, tail_copy_lens, rem_copy_len)``."""
     tot_tail = sum(tail_lens)
     if tot_tail == 0:
         return False, (), s_main
-    if not allow_inline or any(tl % NUM_SUBLANES != 0 for tl in tail_lens):
+    if any(tl % NUM_SUBLANES != 0 for tl in tail_lens):
         return False, (), s_main
 
     padded = tuple(
@@ -526,7 +365,6 @@ def persistent_ring_flash_attention_uly_split_v4(
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
     interpret: Any = False,
-    v4_config: _V4KernelConfig | None = None,
 ) -> jax.Array:
     """Single-launch persistent 2-hop Ulysses-split ring attention megakernel."""
     if lax.axis_size(ring_axis) != 2:
@@ -547,9 +385,6 @@ def persistent_ring_flash_attention_uly_split_v4(
     tot_tail = sum(tail_lens)
     has_tail = tot_tail > 0
 
-    cfg = _resolve_v4_config() if v4_config is None else v4_config
-    num_sq, eff_sq = _q_subtile_config(bq, cfg.sub_q)
-
     eff_out_dtype = q3.dtype if out_dtype is None else out_dtype
 
     mk_2d = _normalize_mk_for_kernel(mk, num_q_heads=num_q_heads, uly_size=uly_size)
@@ -559,7 +394,6 @@ def persistent_ring_flash_attention_uly_split_v4(
         s_main=s_main,
         bkv=bkv,
         tail_lens=tail_lens,
-        allow_inline=cfg.inline_tail,
     )
     legacy_tail = has_tail and not use_inline_tail
     if legacy_tail:
@@ -589,7 +423,6 @@ def persistent_ring_flash_attention_uly_split_v4(
     tiles_per_q_head_pair = q_heads_per_kv_head * q_tiles
     tiles_per_kvh = uly_size * tiles_per_q_head_pair
     total_q_tiles = num_kv_heads * tiles_per_kvh
-    use_2d = num_sq == 1
 
     _, eff_disable_bc, eff_skip_barrier, _ = _resolve_compiler_flags(
         uniform_fixed_m=True,
@@ -650,12 +483,11 @@ def persistent_ring_flash_attention_uly_split_v4(
             idx += 2
         else:
             sem_kt = sem_vt = None
-        bsem = refs[idx]
-        send_k_sem = refs[idx + 1]
-        recv_k_sem = refs[idx + 2]
-        send_v_sem = refs[idx + 3]
-        recv_v_sem = refs[idx + 4]
-        idx += 5
+        send_k_sem = refs[idx]
+        recv_k_sem = refs[idx + 1]
+        send_v_sem = refs[idx + 2]
+        recv_v_sem = refs[idx + 3]
+        idx += 4
         if legacy_tail:
             send_kt_sem, recv_kt_sem, send_vt_sem, recv_vt_sem = refs[idx : idx + 4]
             idx += 4
@@ -665,11 +497,7 @@ def persistent_ring_flash_attention_uly_split_v4(
         my_ring = lax.axis_index(ring_axis)
         ring_partner = lax.rem(my_ring + 1, 2)
 
-        _ring_barrier(
-            ring_axis,
-            ring_partner,
-            None if cfg.fast_barrier else bsem.at[0],
-        )
+        _ring_barrier(ring_axis, ring_partner)
 
         # Launch remote K/V chunk transfers across ring before compute begins so
         # ICI overlaps behind hop 0 compute of each chunk.
@@ -895,9 +723,6 @@ def persistent_ring_flash_attention_uly_split_v4(
                     o_sc,
                     l_sc,
                     m_fixed,
-                    bq=bq,
-                    num_sq=num_sq,
-                    eff_sq=eff_sq,
                     score_scale=score_scale,
                 )
 
@@ -909,9 +734,9 @@ def persistent_ring_flash_attention_uly_split_v4(
         _start_kv_dma(k_hbm, v_hbm, 0, 0, 0, hop0_start)
 
         def _run_step(step: Any) -> None:
-            cur_q = (step & 1) if cfg.db_q_out else 0
-            nxt_q = cur_q ^ 1 if cfg.db_q_out else 0
-            cur_o = (step & 1) if cfg.db_q_out else 0
+            cur_q = step & 1
+            nxt_q = cur_q ^ 1
+            cur_o = cur_q
 
             h_q, qi = _decode_step(step)
             kvh = lax.div(step, tiles_per_kvh)
@@ -924,22 +749,15 @@ def persistent_ring_flash_attention_uly_split_v4(
             def _wait_qn():
                 _wait_q_dma(h_q, qi, cur_q)
 
-            if cfg.db_q_out:
-
-                @pl.when(step + 1 < total_q_tiles)
-                def _pref_q_next():
-                    hn, qin = _decode_step(step + 1)
-                    _start_q_dma(hn, qin, nxt_q)
+            @pl.when(step + 1 < total_q_tiles)
+            def _pref_q_next():
+                hn, qin = _decode_step(step + 1)
+                _start_q_dma(hn, qin, nxt_q)
 
             m_fixed = mk_ref[0, h_q] - FIXED_M_RECENTER
 
-            if use_2d:
-                o_sc[...] = jnp.zeros_like(o_sc)
-                l_sc[...] = jnp.zeros_like(l_sc)
-            else:
-                for si in range(num_sq):
-                    o_sc[si] = jnp.zeros_like(o_sc[si])
-                    l_sc[si] = jnp.zeros_like(l_sc[si])
+            o_sc[...] = jnp.zeros_like(o_sc)
+            l_sc[...] = jnp.zeros_like(l_sc)
 
             q_tile_ref = q_vmem.at[cur_q]
             leg_kt_l = leg_vt_l = None
@@ -986,11 +804,8 @@ def persistent_ring_flash_attention_uly_split_v4(
                     l_sc,
                     m_fixed,
                     tot_tail=tot_tail,
-                    bkv_fixed=bkv,
-                    num_sq=num_sq,
-                    eff_sq=eff_sq,
+                    bkv=bkv,
                     score_scale=score_scale,
-                    cfg=cfg,
                 )
             elif use_inline_tail:
                 _wait_inline_tail_dma(k_hbm, v_hbm, kvh, tail0_slot)
@@ -1002,11 +817,8 @@ def persistent_ring_flash_attention_uly_split_v4(
                     l_sc,
                     m_fixed,
                     tot_tail=tot_tail,
-                    bkv_fixed=bkv,
-                    num_sq=num_sq,
-                    eff_sq=eff_sq,
+                    bkv=bkv,
                     score_scale=score_scale,
-                    cfg=cfg,
                 )
 
             _run_hop_unified(
@@ -1037,11 +849,8 @@ def persistent_ring_flash_attention_uly_split_v4(
                     l_sc,
                     m_fixed,
                     tot_tail=tot_tail,
-                    bkv_fixed=bkv,
-                    num_sq=num_sq,
-                    eff_sq=eff_sq,
+                    bkv=bkv,
                     score_scale=score_scale,
-                    cfg=cfg,
                 )
             elif use_inline_tail:
                 _wait_inline_tail_dma(k_rem_hbm, v_rem_hbm, kvh, tail1_slot)
@@ -1053,44 +862,27 @@ def persistent_ring_flash_attention_uly_split_v4(
                     l_sc,
                     m_fixed,
                     tot_tail=tot_tail,
-                    bkv_fixed=bkv,
-                    num_sq=num_sq,
-                    eff_sq=eff_sq,
+                    bkv=bkv,
                     score_scale=score_scale,
-                    cfg=cfg,
                 )
 
-            if cfg.db_q_out:
-
-                @pl.when(step >= 2)
-                def _wait_prev_o():
-                    ph_q, pqi = _decode_step(step - 2)
-                    pq_off = pl.multiple_of(pqi * bq, bq)
-                    pltpu.make_async_copy(
-                        out_vmem.at[cur_o],
-                        out_hbm.at[ph_q, :, pl.ds(pq_off, bq)],
-                        sem_out.at[cur_o],
-                    ).wait()
+            @pl.when(step >= 2)
+            def _wait_prev_o():
+                ph_q, pqi = _decode_step(step - 2)
+                pq_off = pl.multiple_of(pqi * bq, bq)
+                pltpu.make_async_copy(
+                    out_vmem.at[cur_o],
+                    out_hbm.at[ph_q, :, pl.ds(pq_off, bq)],
+                    sem_out.at[cur_o],
+                ).wait()
 
             # Normalize into out_vmem[cur_o].
-            if use_2d:
-                l_tot = l_sc[...]
-                l_safe = jnp.maximum(l_tot, LSE_EPS)
-                inv_l = 1.0 / l_safe
-                out_vmem.at[cur_o][...] = jnp.where(
-                    l_tot[0:1, :] > 0.0, o_sc[...] * inv_l[0:1, :], 0.0
-                ).astype(eff_out_dtype)
-            else:
-                parts = []
-                for si in range(num_sq):
-                    l_cur = l_sc[si]
-                    l_safe = jnp.maximum(l_cur, LSE_EPS)
-                    inv_l = 1.0 / l_safe
-                    norm = jnp.where(
-                        l_cur[0:1, :] > 0.0, o_sc[si] * inv_l[0:1, :], 0.0
-                    ).astype(eff_out_dtype)
-                    parts.append(norm)
-                out_vmem.at[cur_o][...] = jnp.concatenate(parts, axis=1)
+            l_tot = l_sc[...]
+            l_safe = jnp.maximum(l_tot, LSE_EPS)
+            inv_l = 1.0 / l_safe
+            out_vmem.at[cur_o][...] = jnp.where(
+                l_tot[0:1, :] > 0.0, o_sc[...] * inv_l[0:1, :], 0.0
+            ).astype(eff_out_dtype)
 
             q_off_out = pl.multiple_of(qi * bq, bq)
             oc = pltpu.make_async_copy(
@@ -1099,23 +891,20 @@ def persistent_ring_flash_attention_uly_split_v4(
                 sem_out.at[cur_o],
             )
             oc.start()
-            if not cfg.db_q_out:
-                oc.wait()
 
         lax.fori_loop(0, total_q_tiles, _make_persistent_step_fn(_run_step), None)
 
-        if cfg.db_q_out:
-            for prev in (1, 2):
-                if total_q_tiles >= prev:
-                    tstep = total_q_tiles - prev
-                    th_q, tqi = _decode_step(tstep)
-                    tq_off = pl.multiple_of(tqi * bq, bq)
-                    slot = tstep & 1
-                    pltpu.make_async_copy(
-                        out_vmem.at[slot],
-                        out_hbm.at[th_q, :, pl.ds(tq_off, bq)],
-                        sem_out.at[slot],
-                    ).wait()
+        for prev in (1, 2):
+            if total_q_tiles >= prev:
+                tstep = total_q_tiles - prev
+                th_q, tqi = _decode_step(tstep)
+                tq_off = pl.multiple_of(tqi * bq, bq)
+                slot = tstep & 1
+                pltpu.make_async_copy(
+                    out_vmem.at[slot],
+                    out_hbm.at[th_q, :, pl.ds(tq_off, bq)],
+                    sem_out.at[slot],
+                ).wait()
 
         # Ensure all outbound remote DMAs completed before returning.
         for c_list in k_copies:
@@ -1158,20 +947,13 @@ def persistent_ring_flash_attention_uly_split_v4(
         )
         out_specs.extend([hbm_spec, hbm_spec])
 
-    n_slots = 2 if cfg.db_q_out else 1
-    o_sc_shape = (head_dim_v, bq) if use_2d else (num_sq, head_dim_v, eff_sq)
-    lm_sc_shape = (NUM_SUBLANES, bq) if use_2d else (num_sq, NUM_SUBLANES, eff_sq)
     scratch_shapes: list[Any] = [
-        pltpu.VMEM((n_slots, bq, head_dim_qk), jnp.bfloat16),  # q_vmem
-        pltpu.VMEM(o_sc_shape, jnp.float32),  # o_sc
-        pltpu.VMEM(lm_sc_shape, jnp.float32),  # l_sc
+        pltpu.VMEM((2, bq, head_dim_qk), jnp.bfloat16),  # q_vmem
+        pltpu.VMEM((head_dim_v, bq), jnp.float32),  # o_sc
+        pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),  # l_sc
+        pltpu.VMEM((2, bkv, head_dim_qk), jnp.bfloat16),  # k_vmem
+        pltpu.VMEM((2, bkv, head_dim_v), jnp.bfloat16),  # v_vmem
     ]
-    scratch_shapes.extend(
-        [
-            pltpu.VMEM((2, bkv, head_dim_qk), jnp.bfloat16),  # k_vmem
-            pltpu.VMEM((2, bkv, head_dim_v), jnp.bfloat16),  # v_vmem
-        ]
-    )
     if legacy_tail:
         scratch_shapes.extend(
             [
@@ -1181,11 +963,11 @@ def persistent_ring_flash_attention_uly_split_v4(
         )
     scratch_shapes.extend(
         [
-            pltpu.VMEM((n_slots, head_dim_v, bq), eff_out_dtype),  # out_vmem
+            pltpu.VMEM((2, head_dim_v, bq), eff_out_dtype),  # out_vmem
             pltpu.SemaphoreType.DMA((2,)),  # sem_k
             pltpu.SemaphoreType.DMA((2,)),  # sem_v
-            pltpu.SemaphoreType.DMA((n_slots,)),  # sem_q
-            pltpu.SemaphoreType.DMA((n_slots,)),  # sem_out
+            pltpu.SemaphoreType.DMA((2,)),  # sem_q
+            pltpu.SemaphoreType.DMA((2,)),  # sem_out
         ]
     )
     if legacy_tail:
@@ -1197,7 +979,6 @@ def persistent_ring_flash_attention_uly_split_v4(
         )
     scratch_shapes.extend(
         [
-            pltpu.SemaphoreType.REGULAR((2,)),  # bsem
             pltpu.SemaphoreType.DMA((n_chunks, uly_size)),  # send_k_sem
             pltpu.SemaphoreType.DMA((n_chunks, uly_size)),  # recv_k_sem
             pltpu.SemaphoreType.DMA((n_chunks, uly_size)),  # send_v_sem
@@ -1262,7 +1043,6 @@ def ring_flash_attention_uly_split_v4(
     precomputed_stats_already_uly_exchanged: bool = False,
     fuse_final_norm: bool | None = None,
     interpret: Any = False,
-    v4_config: _V4KernelConfig | None = None,
 ) -> jax.Array:
     """Drop-in replacement for ``ring_flash_attention_uly_split_bhsd``."""
     del fuse_final_norm  # v4 always fuses final normalization in VMEM.
@@ -1290,15 +1070,14 @@ def ring_flash_attention_uly_split_v4(
             f"Unsupported shape for attn_v4: s_local={s_local}, kv_seq_len={kv_seq_len}"
         )
     bsizes, full_tiles, tail_lens = plan
-    if v4_config is None:
-        bsizes, full_tiles, tail_lens = _maybe_override_block_kv(
-            bsizes,
-            full_tiles,
-            tail_lens,
-            s_local=s_local,
-            kv_seq_len=kv_seq_len,
-            uly_size=uly_size,
-        )
+    bsizes, full_tiles, tail_lens = _maybe_override_block_kv(
+        bsizes,
+        full_tiles,
+        tail_lens,
+        s_local=s_local,
+        kv_seq_len=kv_seq_len,
+        uly_size=uly_size,
+    )
 
     if precomputed_stats is not None:
         kv_orig_len = uly_size * s_local if kv_seq_len is None else kv_seq_len
@@ -1329,14 +1108,11 @@ def ring_flash_attention_uly_split_v4(
             kv_seq_len=kv_seq_len,
         )
 
-    eff_persistent = _env_flag(ATTN_V4_PERSISTENT_ENV, True)
-    cfg = _resolve_v4_config() if v4_config is None else v4_config
-
     q_bf16 = q.astype(jnp.bfloat16)
     k_bf16 = k.astype(jnp.bfloat16)
     v_bf16 = v.astype(jnp.bfloat16)
 
-    if eff_persistent and ring_size == 2:
+    if ring_size == 2:
 
         def _pers_fixed(_: None) -> jax.Array:
             mk_u = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
@@ -1355,7 +1131,6 @@ def ring_flash_attention_uly_split_v4(
                 disable_bounds_checks=disable_bounds_checks,
                 skip_device_barrier=skip_device_barrier,
                 interpret=interpret,
-                v4_config=cfg,
             )
 
         def _direct_hybrid_lse_scan(_: None) -> jax.Array:

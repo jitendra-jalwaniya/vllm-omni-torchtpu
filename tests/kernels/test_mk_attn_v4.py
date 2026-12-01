@@ -33,10 +33,8 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     ring_flash_attention_uly_split_bhsd,
 )
 from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
-    ATTN_V4_BLOCK_KV_ENV,
     _maybe_override_block_kv,
     _plan_inline_tail,
-    _V4KernelConfig,
     attn_v4_enabled,
     ring_flash_attention_uly_split_v4,
 )
@@ -193,7 +191,6 @@ def test_inline_tail_planner():
         s_main=18432,
         bkv=2048,
         tail_lens=(512, 424),
-        allow_inline=True,
     )
     assert use is True
     assert copy_lens == (512, 512)
@@ -205,13 +202,11 @@ def test_inline_tail_planner():
         s_main=18432,
         bkv=2048,
         tail_lens=(512, 420),
-        allow_inline=True,
     )
     assert use_bad is False
 
 
-def test_block_kv_override(monkeypatch):
-    monkeypatch.delenv(ATTN_V4_BLOCK_KV_ENV, raising=False)
+def test_block_kv_override():
     base = (BlockSizes(4736, 2048), 9, (512, 424))
     kw = dict(s_local=18944, kv_seq_len=37800, uly_size=2)
     # WAN 720p: 9 x 2048 -> 8 x 2304 with the identical s_main/tail split.
@@ -220,14 +215,8 @@ def test_block_kv_override(monkeypatch):
     assert full == 8
     assert tails == (512, 424)
     # Inline tail stays eligible at the new block size.
-    assert _plan_inline_tail(
-        s_local=18944, s_main=18432, bkv=2304, tail_lens=tails, allow_inline=True
-    )[0]
-    # Opt-out, s_main change (2560 -> 7 tiles), and VMEM guard (bq=9472) keep base.
-    for env, b in (("0", base), ("2560", base)):
-        monkeypatch.setenv(ATTN_V4_BLOCK_KV_ENV, env)
-        assert _maybe_override_block_kv(*b, **kw) == b
-    monkeypatch.delenv(ATTN_V4_BLOCK_KV_ENV)
+    assert _plan_inline_tail(s_local=18944, s_main=18432, bkv=2304, tail_lens=tails)[0]
+    # VMEM guard (bq=9472) keeps base.
     big_q = (BlockSizes(9472, 2048), 9, (512, 424))
     assert _maybe_override_block_kv(*big_q, **kw) == big_q
     # Small shapes (s_local < 2304) never change.
@@ -240,24 +229,15 @@ def test_block_kv_override(monkeypatch):
 
 @requires_8_cpu_devices
 @pytest.mark.parametrize(
-    "cfg_kwargs",
+    "kv_seq_len",
     [
-        {"sub_q": 0, "roll_inner": True},
-        {"sub_q": 256, "roll_inner": True},
-        {"sub_q": 256, "roll_inner": False},
-        {"sub_q": 0, "inline_tail": False},
+        pytest.param(KV_SEQ_LEN, id="inline_tail"),
+        pytest.param(S_LOCAL * ULY - 92, id="legacy_tail"),
     ],
 )
-def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
+def test_v4_branch1_fixed_parity(kv_seq_len):
     q, k, v = _make_qkv(heads=2, seed=11)
-    ref = _baseline_3d(q, k, v)
-    cfg = _V4KernelConfig(
-        inline_tail=cfg_kwargs.get("inline_tail", True),
-        roll_inner=cfg_kwargs.get("roll_inner", True),
-        sub_q=cfg_kwargs["sub_q"],
-        fast_barrier=True,
-        db_q_out=True,
-    )
+    ref = _baseline_3d(q, k, v, kv_seq_len=kv_seq_len)
     ip = pltpu.InterpretParams(detect_races=False)
 
     def _cand(qi, ki, vi):
@@ -268,11 +248,10 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
             uly_size=ULY,
             ring_axis="ring",
             uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
+            kv_seq_len=kv_seq_len,
             zero_q_pad=True,
             block_q_override=512,
             interpret=ip,
-            v4_config=cfg,
         )[None, None]
 
     cand = _run_3d(_cand, q, k, v)
