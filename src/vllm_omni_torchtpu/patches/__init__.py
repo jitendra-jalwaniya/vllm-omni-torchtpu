@@ -151,12 +151,6 @@ def apply_omni_model_specific_patches() -> None:
 
     patch_wan_cross_attn_kv_cache()
     _patch_wan_cross_attn_norm_opt()
-    try:
-        from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import patch_wan_mk_qkv
-
-        patch_wan_mk_qkv()
-    except Exception as exc:  # pragma: no cover - optional megakernel hook
-        logger.warning("Skipping Wan MK-QKV patch due to import/init error: %s", exc)
     # Opt-in cross-attention subblock and non-DiT/HLO glue hooks (default OFF):
     from vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock import (
         patch_wan_cross_attn_subblock,
@@ -1310,7 +1304,7 @@ def _patch_wan_cross_attn_norm_opt() -> None:
 
 
 _WAN_DIT_COMPILER_OPTIONS_PATCHED = "_tpu_wan_dit_compiler_options_patched"
-_VALID_XLA_OPT_LEVELS = frozenset({"O0", "O1", "O2", "O3"})
+_VALID_XLA_OPT_LEVELS = frozenset({"O2"})
 
 
 def _get_tpu_custom_compiler_options() -> Any:
@@ -1372,9 +1366,9 @@ def _read_wan_dit_compiler_options() -> dict[str, str]:
 def _patch_wan_dit_compiler_options() -> None:
     """Scope XLA TPU compiler options exclusively to WanTransformer3DModel.
 
-    Opt-in via ``VLLM_OMNI_TPU_WAN_DIT_SCOPED_VMEM_KIB`` (e.g. ``49152`` or
-    ``65472``) and/or ``VLLM_OMNI_TPU_WAN_DIT_OPT_LEVEL`` (e.g. ``O2``); off by
-    default. Applying larger scoped VMEM and O2 optimization strictly inside
+    Opt-in via ``VLLM_OMNI_TPU_WAN_DIT_SCOPED_VMEM_KIB`` (e.g. ``60416``) and/or
+    ``VLLM_OMNI_TPU_WAN_DIT_OPT_LEVEL`` (``O2``); off by default. Applying larger
+    scoped VMEM and O2 optimization strictly inside
     ``WanTransformer3DModel.forward`` (flushing inputs before entry and outputs
     before exit) unlocks higher MXU utilization on wide DiT GEMMs while leaving
     8-way spatially-sharded VAE decode untouched at default 32 MiB / O1.
