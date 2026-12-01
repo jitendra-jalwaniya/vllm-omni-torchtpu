@@ -426,7 +426,7 @@ def test_wan_ffn_nouter_v2_end_to_end_interpret():
     assert cos > 0.99995
 
 
-@pytest.mark.parametrize("impl", ["tanh", "logistic", "exp2"])
+@pytest.mark.parametrize("impl", ["tanh", "logistic"])
 def test_exact_gelu_f32_edge_cases(impl: str):
     xs = jnp.asarray(
         [

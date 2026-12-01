@@ -50,7 +50,6 @@ _GELU_SQRT_2_OVER_PI_X_C = _GELU_SQRT_2_OVER_PI * 0.044715
 
 _SUB_M = 256
 _SUB_N = 256
-_NEG_2_LOG2E = -2.0 * math.log2(math.e)
 _GELU_2_SQRT_2_OVER_PI = 2.0 * _GELU_SQRT_2_OVER_PI
 _GELU_2_SQRT_2_OVER_PI_X_C = 2.0 * _GELU_SQRT_2_OVER_PI_X_C
 
@@ -78,7 +77,7 @@ class FfnNOuterV2Config:
     prefetch_w_dn: bool = False
     vmem_limit_bytes: int = 59 * 1024 * 1024
     lp_scheduler: bool = True
-    gelu_impl: str = "tanh"  # "tanh" | "logistic" | "exp2"
+    gelu_impl: str = "tanh"  # "tanh" | "logistic"
     # Optional: fuse LN3+AdaLN3 into M-outer W_up (single x read, zero xn HBM).
     fuse_norm: bool = False
     sub_n_up: int = 256  # inner dot N tile for fused M-outer W_up (256 or 512)
@@ -103,12 +102,6 @@ def exact_gelu_f32(y: jax.Array, impl: str = "tanh") -> jax.Array:
         )
         return y * lax.logistic(u2)
     u = y * (F32(_GELU_SQRT_2_OVER_PI) + F32(_GELU_SQRT_2_OVER_PI_X_C) * (y * y))
-    if impl == "exp2":
-        # Exact identity using v7x native EUP exp2:
-        # clamp exponent input to avoid +inf*0 edge if |y| is huge, though for
-        # finite y <= 1e4, 1/(1+inf) = 0 -> y*0 = 0 is already exact.
-        e = jnp.exp2(jnp.clip(F32(_NEG_2_LOG2E) * u, F32(-126.0), F32(126.0)))
-        return y * lax.reciprocal(F32(1.0) + e)
     return F32(0.5) * y * (F32(1.0) + lax.tanh(u))
 
 
@@ -473,7 +466,7 @@ def _check_cfg(seq_len: int, dim: int, ffn_dim: int, cfg: FfnNOuterV2Config) -> 
                 and cfg.ep_rows_dn % NUM_SUBLANES == 0,
                 "ep_dn",
             ),
-            (cfg.gelu_impl in ("tanh", "logistic", "exp2"), "gelu_impl"),
+            (cfg.gelu_impl in ("tanh", "logistic"), "gelu_impl"),
         )
     )
     for ok, name in checks:
