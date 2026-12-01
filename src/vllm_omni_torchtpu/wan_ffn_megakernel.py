@@ -19,15 +19,12 @@ FP32 tanh-GELU). Routes ``WanTransformerBlock``'s
 ``norm3``/``ffn`` stand-ins (composes with ``wan_block_boundary`` and existing
 norm patches): M-outer Pallas fused ``LN3 + AdaLN3 -> W_up -> exact GELU``
 (single ``x`` HBM read, no normalized activation round-trip) + N-outer Pallas
-``wan_ffn_dn_v2``.
-
-Set ``VLLM_OMNI_TPU_WAN_MK_FFN_REPLACE_WEIGHTS=1`` (default) to release the
-original ``(N, K)`` HBM weight after one-time packing (zero static HBM bloat).
+``wan_ffn_dn_v2``. Releases the original ``(N, K)`` HBM weight after one-time
+packing so weights are not duplicated.
 """
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import torch
@@ -45,44 +42,6 @@ _FOREIGN_NORM3_FLAGS = (
     "_tpu_wan_fused_norm_adaln_wrapped",
     "_tpu_wan_norm3_dminor_fenced",
 )
-
-
-def _env_int(prefix: str, suffix: str, default: int) -> int:
-    return int(os.environ.get(f"{prefix}_{suffix}", default))
-
-
-def _nouter_cfg() -> Any:
-    from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import FfnNOuterV2Config
-
-    bn_up = _env_int(WAN_MK_FFN_ENV, "BN_UP", 1536)
-    bm_dn = _env_int(WAN_MK_FFN_ENV, "BM_DN", 512)
-    bn_dn = _env_int(WAN_MK_FFN_ENV, "BN_DN", 1024)
-    default_sub_n_up = 512 if bn_up % 512 == 0 else 256
-    default_sub_m = 512 if bm_dn % 512 == 0 else 256
-    default_sub_n = 512 if bn_dn % 512 == 0 else 256
-    sub_m_dn = _env_int(WAN_MK_FFN_ENV, "SUB_M_DN", default_sub_m)
-    sub_n_dn = _env_int(WAN_MK_FFN_ENV, "SUB_N_DN", default_sub_n)
-    return FfnNOuterV2Config(
-        bm_up=_env_int(WAN_MK_FFN_ENV, "BM_UP", 512),
-        bn_up=bn_up,
-        bk_up=_env_int(WAN_MK_FFN_ENV, "BK_UP", 1024),
-        w_buf_up=_env_int(WAN_MK_FFN_ENV, "WBUF_UP", 2),
-        bm_dn=bm_dn,
-        bn_dn=bn_dn,
-        bk_dn=_env_int(WAN_MK_FFN_ENV, "BK_DN", 1536),
-        ep_rows_up=_env_int(WAN_MK_FFN_ENV, "EP_UP", 64),
-        ep_rows_dn=_env_int(WAN_MK_FFN_ENV, "EP_DN", 64),
-        sub_m_dn=sub_m_dn,
-        sub_n_dn=sub_n_dn,
-        vmem_limit_bytes=_env_int(WAN_MK_FFN_ENV, "VMEM_MIB", 59) * 1024 * 1024,
-        lp_scheduler=_env_int(WAN_MK_FFN_ENV, "LP", 0) == 1,
-        gelu_impl=os.environ.get(f"{WAN_MK_FFN_ENV}_GELU", "logistic").strip(),
-        sub_n_up=_env_int(WAN_MK_FFN_ENV, "SUB_N_UP", default_sub_n_up),
-        norm_rows=_env_int(WAN_MK_FFN_ENV, "NORM_ROWS", 16),
-        snake_up=_env_int(WAN_MK_FFN_ENV, "SNAKE_UP", 1) == 1,
-        f32_bias_up=_env_int(WAN_MK_FFN_ENV, "F32_BIAS_UP", 1) == 1,
-        one_pass_norm=_env_int(WAN_MK_FFN_ENV, "NORM_1PASS", 0) == 1,
-    )
 
 
 class _PendingFfn:
@@ -109,12 +68,7 @@ class _PendingFfn:
         return self._run(x, self._gate)
 
 
-def _install_ffn(
-    block: Any,
-    *,
-    cfg: Any,
-    replace_weights: bool,
-) -> None:
+def _install_ffn(block: Any, *, cfg: Any) -> None:
     """Replaces ``block.norm3`` / ``block.ffn`` forwards with deferring ones."""
     from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
 
@@ -146,10 +100,10 @@ def _install_ffn(
         )
 
         w_up = wan_kn_tile_pack.packed_weight(
-            up, cfg.bn_up, chunk_axis="n", replace=replace_weights
+            up, cfg.bn_up, chunk_axis="n", replace=True
         )
         w_dn = wan_kn_tile_pack.packed_weight_subchunks(
-            dn, cfg.bn_dn, cfg.sub_n_dn, replace=replace_weights
+            dn, cfg.bn_dn, cfg.sub_n_dn, replace=True
         )
         op = wan_ffn_nouter_v2_op(cfg)
         return op(x, scale, shift, gate, w_up, up.bias, w_dn, dn.bias, eps)
@@ -188,24 +142,18 @@ def patch_wan_ffn_megakernel() -> None:
     if getattr(WanTransformerBlock.forward, _PATCHED, False):
         return
 
-    cfg = _nouter_cfg()
-    replace_weights = _env_int(WAN_MK_FFN_ENV, "REPLACE_WEIGHTS", 1) == 1
+    from vllm_omni_torchtpu.kernels.megakernels.ffn_nouter_v2 import (
+        DEFAULT_NOUTER_V2_CONFIG,
+    )
+
+    cfg = DEFAULT_NOUTER_V2_CONFIG
     orig_forward = WanTransformerBlock.forward
 
     def _mk_ffn_block_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
         if not getattr(self, _INSTALLED, False):
-            _install_ffn(
-                self,
-                cfg=cfg,
-                replace_weights=replace_weights,
-            )
+            _install_ffn(self, cfg=cfg)
         return orig_forward(self, *args, **kwargs)
 
     setattr(_mk_ffn_block_forward, _PATCHED, True)
     WanTransformerBlock.forward = _mk_ffn_block_forward
-    logger.info(
-        "Applied TPU patch: %s (replace=%s, %s).",
-        WAN_MK_FFN_ENV,
-        replace_weights,
-        cfg,
-    )
+    logger.info("Applied TPU patch: %s (%s).", WAN_MK_FFN_ENV, cfg)

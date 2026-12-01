@@ -209,7 +209,6 @@ def _small_cfg(
     *,
     bk_up: int = 128,
     bk_dn: int = 128,
-    gelu_impl: str = "tanh",
 ) -> ffn_nouter_v2.FfnNOuterV2Config:
     return ffn_nouter_v2.FfnNOuterV2Config(
         bm_up=256,
@@ -221,7 +220,8 @@ def _small_cfg(
         bk_dn=bk_dn,
         ep_rows_up=64,
         ep_rows_dn=64,
-        gelu_impl=gelu_impl,
+        sub_m_dn=256,
+        sub_n_dn=256,
         sub_n_up=256,
     )
 
@@ -282,7 +282,7 @@ def test_wan_ffn_nouter_v2_end_to_end_interpret():
         wu_nk.astype(jnp.float32),
         precision=lax.Precision.HIGHEST,
     ) + bu.astype(jnp.float32)
-    gf = ffn_nouter_v2.exact_gelu_f32(h, "tanh")
+    gf = ffn_nouter_v2.exact_gelu_f32(h)
     o = jnp.einsum(
         "bsk,nk->bsn",
         gf,
@@ -302,8 +302,7 @@ def test_wan_ffn_nouter_v2_end_to_end_interpret():
     assert cos > 0.99995
 
 
-@pytest.mark.parametrize("impl", ["tanh", "logistic"])
-def test_exact_gelu_f32_edge_cases(impl: str):
+def test_exact_gelu_f32_edge_cases():
     xs = jnp.asarray(
         [
             -1e4,
@@ -323,9 +322,13 @@ def test_exact_gelu_f32_edge_cases(impl: str):
         ],
         dtype=jnp.float32,
     )
-    y = ffn_nouter_v2.exact_gelu_f32(xs, impl)
+    y = ffn_nouter_v2.exact_gelu_f32(xs)
     assert bool(jnp.all(jnp.isfinite(y)))
-    ref = ffn_nouter_v2.exact_gelu_f32(xs, "tanh")
+    u = xs * (
+        jnp.float32(ffn_nouter_v2._GELU_SQRT_2_OVER_PI)
+        + jnp.float32(ffn_nouter_v2._GELU_SQRT_2_OVER_PI_X_C) * (xs * xs)
+    )
+    ref = jnp.float32(0.5) * xs * (jnp.float32(1.0) + lax.tanh(u))
     np.testing.assert_allclose(np.asarray(y), np.asarray(ref), rtol=1e-6, atol=1e-6)
     assert float(y[0]) == 0.0
     assert float(y[-1]) == 1e4
@@ -338,11 +341,17 @@ def test_check_cfg_rejects_bad_values():
             256,
             256,
             ffn_nouter_v2.FfnNOuterV2Config(
-                bm_up=256, bn_up=256, bk_up=128, bm_dn=512, bn_dn=256, bk_dn=128
+                bm_up=256,
+                bn_up=256,
+                bk_up=128,
+                sub_n_up=256,
+                bm_dn=512,
+                bn_dn=256,
+                bk_dn=128,
+                sub_m_dn=256,
+                sub_n_dn=256,
             ),
         )
-    with pytest.raises(ValueError, match="gelu_impl"):
-        ffn_nouter_v2._check_cfg(256, 256, 256, _small_cfg(gelu_impl="approx"))
     with pytest.raises(ValueError, match="sub_m_dn"):
         ffn_nouter_v2._check_cfg(
             256,
@@ -352,10 +361,12 @@ def test_check_cfg_rejects_bad_values():
                 bm_up=256,
                 bn_up=256,
                 bk_up=128,
+                sub_n_up=256,
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
                 sub_m_dn=512,
+                sub_n_dn=256,
             ),
         )
     with pytest.raises(ValueError, match="sub_n_dn"):
@@ -367,9 +378,11 @@ def test_check_cfg_rejects_bad_values():
                 bm_up=256,
                 bn_up=256,
                 bk_up=128,
+                sub_n_up=256,
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
+                sub_m_dn=256,
                 sub_n_dn=128,
             ),
         )
@@ -388,13 +401,13 @@ def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any):
         bm_up=256,
         bn_up=256,
         bk_up=128,
+        sub_n_up=256,
         bm_dn=bm_dn,
         bn_dn=bn_dn,
         bk_dn=128,
         sub_m_dn=256,
         sub_n_dn=sub_n,
         ep_rows_dn=64,
-        lp_scheduler=False,
     )
     g = _bf16_jax(rng, (1, seq_len, ffn_dim), scale=1.5)
     x_res = _bf16_jax(rng, (1, seq_len, dim), scale=3.0)
@@ -434,6 +447,7 @@ def test_wan_ffn_dn_v2_prefetch_rejects_bad_weight_shape():
         bm_up=256,
         bn_up=256,
         bk_up=128,
+        sub_n_up=256,
         bm_dn=256,
         bn_dn=512,
         bk_dn=128,
@@ -466,46 +480,11 @@ def test_wan_ffn_dn_v2_prefetch_rejects_bad_weight_shape():
         )
 
 
-def test_nouter_cfg_smart_defaults(monkeypatch: pytest.MonkeyPatch):
-    mod = _import_wan_ffn_megakernel()
-    for suffix in ("BM_DN", "BN_DN", "SUB_M_DN", "SUB_N_DN", "LP"):
-        monkeypatch.delenv(f"VLLM_OMNI_TPU_WAN_MK_FFN_{suffix}", raising=False)
-
-    cfg = mod._nouter_cfg()
-    assert (cfg.bm_dn, cfg.bn_dn, cfg.sub_m_dn, cfg.sub_n_dn) == (512, 1024, 512, 512)
-    assert cfg.lp_scheduler is False
-
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_BM_DN", "256")
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_BN_DN", "1280")
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_LP", "1")
-    cfg_256 = mod._nouter_cfg()
-    assert (cfg_256.sub_m_dn, cfg_256.sub_n_dn) == (256, 256)
-    assert cfg_256.lp_scheduler is True
-
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_BM_DN")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_BN_DN")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_LP")
-    cfg_mo = mod._nouter_cfg()
-    assert cfg_mo.sub_n_up == 512
-    assert cfg_mo.norm_rows == 16
-    assert cfg_mo.ep_rows_up == 64
-    assert cfg_mo.gelu_impl == "logistic"
-    assert cfg_mo.f32_bias_up is True
-    assert cfg_mo.snake_up is True
-    assert cfg_mo.one_pass_norm is False
-    assert cfg_mo.lp_scheduler is False
-
-
 @pytest.mark.usefixtures("_pin_jax_cpu")
-@pytest.mark.parametrize("one_pass_norm", [False, True])
-@pytest.mark.parametrize("snake_up", [False, True])
-@pytest.mark.parametrize("f32_bias_up", [False, True])
-def test_wan_ffn_up_v2_mouter_fused_norm_exact(
-    one_pass_norm: bool, snake_up: bool, f32_bias_up: bool
-):
+def test_wan_ffn_up_v2_mouter_fused_norm_exact():
     from jax.experimental.pallas import tpu as pltpu
 
-    rng = np.random.default_rng(77 + int(snake_up) + 2 * int(f32_bias_up))
+    rng = np.random.default_rng(80)
     seq_len, dim, ffn_dim = 768, 256, 512  # n_m=3, n_c=2 (tests even & odd snake)
     cfg = ffn_nouter_v2.FfnNOuterV2Config(
         bm_up=256,
@@ -515,13 +494,10 @@ def test_wan_ffn_up_v2_mouter_fused_norm_exact(
         bn_dn=256,
         bk_dn=128,
         ep_rows_up=64,
-        gelu_impl="logistic",
+        sub_m_dn=256,
+        sub_n_dn=256,
         sub_n_up=256,
         norm_rows=16,
-        snake_up=snake_up,
-        f32_bias_up=f32_bias_up,
-        one_pass_norm=one_pass_norm,
-        lp_scheduler=False,
     )
     x = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
     scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
@@ -558,12 +534,8 @@ def test_wan_ffn_up_v2_mouter_fused_norm_exact(
             + sh.astype(jnp.float32)
         ).astype(jnp.bfloat16)
         acc = _tiled_dot_f32(xn, w, cfg.bk_up)
-        h = (
-            acc + b.astype(jnp.float32)
-            if f32_bias_up
-            else (acc.astype(jnp.bfloat16) + b).astype(jnp.float32)
-        )
-        return ffn_nouter_v2.exact_gelu_f32(h, "logistic").astype(jnp.bfloat16)
+        h = acc + b.astype(jnp.float32)
+        return ffn_nouter_v2.exact_gelu_f32(h).astype(jnp.bfloat16)
 
     ref = _jit_ref(x, scale, shift, wu_kn, bu)
     # 8-row vs full-S CPU sum reduction can flip ~5-130 / 393k BF16 rounding ties.
@@ -576,15 +548,6 @@ def test_wan_ffn_up_v2_mouter_fused_norm_exact(
     )
     assert cos > 0.99999999
 
-    if snake_up:
-        cfg_nosnake = ffn_nouter_v2.FfnNOuterV2Config(
-            **{**cfg.__dict__, "snake_up": False}
-        )
-        out_ns = ffn_nouter_v2.wan_ffn_up_v2(
-            x, scale, shift, wu_ck, bu, eps=1e-6, cfg=cfg_nosnake, interpret=True
-        )
-        assert bool(jnp.array_equal(out, out_ns))
-
 
 def test_check_cfg_fuse_norm_validation():
     with pytest.raises(ValueError, match="norm_rows"):
@@ -596,9 +559,12 @@ def test_check_cfg_fuse_norm_validation():
                 bm_up=256,
                 bn_up=256,
                 bk_up=128,
+                sub_n_up=256,
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
+                sub_m_dn=256,
+                sub_n_dn=256,
                 norm_rows=12,
             ),
         )
@@ -614,6 +580,8 @@ def test_check_cfg_fuse_norm_validation():
                 bm_dn=256,
                 bn_dn=256,
                 bk_dn=128,
+                sub_m_dn=256,
+                sub_n_dn=256,
                 sub_n_up=512,
             ),
         )
