@@ -583,7 +583,7 @@ def _direct_tpu_tensor_to_shm(
 ) -> dict[str, Any] | None:
     """Copy a device tensor directly into POSIX SHM (pooled when free, else one-shot).
 
-    Combines cleanly with O1 (``VLLM_OMNI_TPU_FAST_U8_D2H=1``): when enabled on
+    Combines cleanly with ``VLLM_OMNI_TPU_FAST_U8_D2H=1``: when enabled on
     eligible RGB/RGBA ``uint8`` tensors, copies the TPU-packed 2D ``int32``
     directly into the SHM payload and emits a logical ``uint8`` handle so the
     parent unpacks the exact ``uint8`` tensor zero-copy.
@@ -662,7 +662,7 @@ def _direct_tpu_tensor_to_shm(
             created.append(handle)
         return handle
 
-    # Fallback (O2a): all pooled slots occupied or pooling disabled -> one-shot
+    # Fallback: all pooled slots occupied or pooling disabled -> one-shot
     # SHM segment with upstream borrow_on_unpack=True (zero-copy parent unpack).
     shm = shared_memory.SharedMemory(create=True, size=nbytes)
     succeeded = False

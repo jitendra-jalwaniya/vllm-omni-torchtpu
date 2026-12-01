@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for Window 3 exact-math non-DiT and DiT step-gap optimizations."""
+"""Unit tests for exact-math non-DiT and DiT step-gap optimizations."""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def test_e2_gap_flags_default_off_and_master_override(
     ):
         monkeypatch.delenv(env, raising=False)
 
-    # Legacy master flags MUST NOT auto-enable Window 3 E2 gap features.
+    # Existing opt-in master flags MUST NOT auto-enable E2-gaps features.
     monkeypatch.setenv(wan_nondit_dispatch.WAN_NONDIT_OPT_ENV, "1")
     monkeypatch.setenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, "1")
     monkeypatch.setenv(ipc_patches._FAST_U8_D2H_ENV, "1")
@@ -81,7 +81,7 @@ def test_e2_gap_flags_default_off_and_master_override(
     assert wan_hlo_glue.wan_preblock_flush_enabled() is False
     assert ipc_patches._direct_planar_video_ipc_enabled() is False
 
-    # Window 3 master flag enables defaults, while individual =0 disables cleanly.
+    # Master flag enables defaults, while individual =0 disables cleanly.
     monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
     assert wan_nondit_dispatch._umt5_bias_mode() == "cache"
     assert wan_nondit_dispatch._flag_enabled(
@@ -190,7 +190,6 @@ def test_umt5_pretok_opt_call_order_and_bit_exact(
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 
     monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV, "1")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_BATCH_TEXT_ENCODE", raising=False)
     assert wan_nondit_dispatch._patch_umt5_pretok_opt() is True
 
     events: list[str] = []
@@ -363,7 +362,6 @@ def test_rope_cache_fix_and_preblock_flush(
     monkeypatch.setattr(WanTransformer3DModel, "load_weights", orig_load)
 
     monkeypatch.delenv(wan_hlo_glue.WAN_PATCH_EMBED_OPT_ENV, raising=False)
-    monkeypatch.delenv(wan_hlo_glue.WAN_PREEXPAND_ROPE_ENV, raising=False)
     monkeypatch.setenv(wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV, "1")
     monkeypatch.setenv(wan_hlo_glue.WAN_PREBLOCK_FLUSH_ENV, "1")
     wan_hlo_glue.patch_wan_hlo_glue()
@@ -603,7 +601,6 @@ def test_pretok_sets_mask_meta_and_skips_sdpa_d2h_fallback(
 
     monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_MASK_OPT_ENV, "1")
     monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV, "1")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_BATCH_TEXT_ENCODE", raising=False)
     assert wan_nondit_dispatch._patch_umt5_no_d2h_mask() is True
     assert wan_nondit_dispatch._patch_umt5_pretok_opt() is True
 
@@ -667,7 +664,6 @@ def test_umt5_cfg_branch_only_encoding_and_guards(
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 
     monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_BATCH_TEXT_ENCODE", raising=False)
     assert wan_nondit_dispatch._patch_umt5_pretok_opt() is True
 
     calls: list[str] = []
