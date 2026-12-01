@@ -71,9 +71,7 @@ NUM_LANES = 128
 ATTN_V4_ENV = "VLLM_OMNI_TPU_ATTN_V4"
 ATTN_V4_INLINE_TAIL_ENV = "VLLM_OMNI_TPU_ATTN_V4_INLINE_TAIL"
 ATTN_V4_ROLL_INNER_ENV = "VLLM_OMNI_TPU_ATTN_V4_ROLL_INNER"
-ATTN_V4_FIXED_BKV_COMPUTE_ENV = "VLLM_OMNI_TPU_ATTN_V4_FIXED_BKV_COMPUTE"
 ATTN_V4_SUB_Q_ENV = "VLLM_OMNI_TPU_ATTN_V4_SUB_Q"
-ATTN_V4_BKV_COMPUTE_IN_ENV = "VLLM_OMNI_TPU_ATTN_V4_BKV_COMPUTE_IN"
 ATTN_V4_PERSISTENT_ENV = "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT"
 ATTN_V4_FAST_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_V4_FAST_BARRIER"
 ATTN_V4_REV_D2D_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D"
@@ -174,9 +172,7 @@ def attn_v4_rev_d2d_t_enabled() -> bool:
 class _V4KernelConfig:
     inline_tail: bool
     roll_inner: bool
-    fixed_bkv_compute: int
     sub_q: int
-    bkv_compute_in: int
     fast_barrier: bool
     db_q_out: bool
     rev_d2d_safe_barrier: bool
@@ -185,18 +181,6 @@ class _V4KernelConfig:
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name, "").strip()
     return int(raw) if raw else default
-
-
-def _resolve_bkv_compute(bkv: int, requested: int) -> int:
-    if requested <= 0 or requested >= bkv:
-        return bkv
-    if bkv % requested != 0:
-        raise ValueError(f"bkv={bkv} must be divisible by bkv_compute={requested}")
-    if requested % NUM_SUBLANES != 0:
-        raise ValueError(
-            f"bkv_compute={requested} must be divisible by NUM_SUBLANES={NUM_SUBLANES}"
-        )
-    return requested
 
 
 def _maybe_override_block_kv(
@@ -242,31 +226,15 @@ def _q_subtile_config(bq: int, sub_q: int) -> tuple[int, int]:
 
 
 def _resolve_v4_config(
-    bsizes: BlockSizes,
     *,
     inline_tail: bool | None = None,
     roll_inner: bool | None = None,
-    fixed_bkv_compute: int | None = None,
     sub_q: int | None = None,
-    bkv_compute_in: int | None = None,
     fast_barrier: bool | None = None,
     db_q_out: bool | None = None,
     rev_d2d_safe_barrier: bool | None = None,
 ) -> _V4KernelConfig:
-    bkv = bsizes.block_kv
-    req_fixed = (
-        _env_int(ATTN_V4_FIXED_BKV_COMPUTE_ENV, bkv)
-        if fixed_bkv_compute is None
-        else int(fixed_bkv_compute)
-    )
     req_sub_q = _env_int(ATTN_V4_SUB_Q_ENV, 0) if sub_q is None else int(sub_q)
-    req_in = (
-        _env_int(ATTN_V4_BKV_COMPUTE_IN_ENV, 0)
-        if bkv_compute_in is None
-        else int(bkv_compute_in)
-    )
-    if req_in > 0 and req_in % NUM_SUBLANES != 0:
-        raise ValueError(f"bkv_compute_in={req_in} must be divisible by {NUM_SUBLANES}")
     return _V4KernelConfig(
         inline_tail=(
             _env_flag(ATTN_V4_INLINE_TAIL_ENV, True)
@@ -278,9 +246,7 @@ def _resolve_v4_config(
             if roll_inner is None
             else bool(roll_inner)
         ),
-        fixed_bkv_compute=_resolve_bkv_compute(bkv, req_fixed),
         sub_q=req_sub_q,
-        bkv_compute_in=req_in,
         fast_barrier=(
             _env_flag(ATTN_V4_FAST_BARRIER_ENV, True)
             if fast_barrier is None
@@ -343,7 +309,6 @@ def _fixed_inner_step(
     *,
     score_scale: float,
     valid_len: int | None,
-    bkv_compute_in: int,
 ) -> tuple[jax.Array, jax.Array]:
     """Single fixed-m update over one ``(bkv_c, sq)`` tile."""
     qk = lax.dot_general(
@@ -355,25 +320,12 @@ def _fixed_inner_step(
         qk, v_chunk = _mask_kv_tail(qk, v_chunk, valid_len)
 
     sv_dims = (((0,), (0,)), ((), ()))
-    rows = qk.shape[0]
-    step = (
-        bkv_compute_in
-        if (
-            0 < bkv_compute_in < rows
-            and valid_len is None
-            and rows % bkv_compute_in == 0
-        )
-        else rows
+    s_curr = _exp2(qk - m_fixed)
+    s_cast = s_curr.astype(q_sub.dtype)
+    l_acc = l_acc + s_curr.sum(axis=0, keepdims=True).astype(jnp.float32)
+    o_acc = o_acc + lax.dot_general(
+        v_chunk, s_cast, sv_dims, preferred_element_type=jnp.float32
     )
-    for off in range(0, rows, step):
-        qk_sl = qk[off : off + step] if step < rows else qk
-        v_sl = v_chunk[off : off + step] if step < rows else v_chunk
-        s_curr = _exp2(qk_sl - m_fixed)
-        s_cast = s_curr.astype(q_sub.dtype)
-        l_acc = l_acc + s_curr.sum(axis=0, keepdims=True).astype(jnp.float32)
-        o_acc = o_acc + lax.dot_general(
-            v_sl, s_cast, sv_dims, preferred_element_type=jnp.float32
-        )
     return o_acc, l_acc
 
 
@@ -411,12 +363,9 @@ def _compute_kv_block(
     m_fixed: Any,
     *,
     bq: int,
-    bkv: int,
-    bkv_fixed: int,
     num_sq: int,
     eff_sq: int,
     score_scale: float,
-    cfg: _V4KernelConfig,
 ) -> None:
     """Computes one ``(bkv, D)`` K/V block with the fixed-m update."""
     use_2d = num_sq == 1
@@ -425,71 +374,19 @@ def _compute_kv_block(
         return q_buf[...] if use_2d else q_buf[pl.ds(si * eff_sq, eff_sq), :]
 
     def _run_sub_fixed(si: int) -> None:
-        n_sub = bkv // bkv_fixed
-        if n_sub == 1:
-            q_sub = _q_slice(si)
-            o_new, l_new = _fixed_inner_step(
-                q_sub,
-                k_buf[...],
-                v_buf[...],
-                _read_sc(o_sc, si, use_2d),
-                _read_sc(l_sc, si, use_2d),
-                m_fixed,
-                score_scale=score_scale,
-                valid_len=None,
-                bkv_compute_in=cfg.bkv_compute_in,
-            )
-            _write_sc(o_sc, si, o_new, use_2d)
-            _write_sc(l_sc, si, l_new, use_2d)
-            return
-
-        if eff_sq <= 512:
-
-            def _body_carry(k_idx: Any, carry: tuple[jax.Array, jax.Array]):
-                o_acc, l_acc = carry
-                q_sub = _q_slice(si)
-                sk = pl.ds(k_idx * bkv_fixed, bkv_fixed)
-                return _fixed_inner_step(
-                    q_sub,
-                    k_buf[sk, :],
-                    v_buf[sk, :],
-                    o_acc,
-                    l_acc,
-                    m_fixed,
-                    score_scale=score_scale,
-                    valid_len=None,
-                    bkv_compute_in=cfg.bkv_compute_in,
-                )
-
-            o_res, l_res = _run_fori(
-                0,
-                n_sub,
-                _body_carry,
-                (_read_sc(o_sc, si, use_2d), _read_sc(l_sc, si, use_2d)),
-                unroll=not cfg.roll_inner,
-            )
-            _write_sc(o_sc, si, o_res, use_2d)
-            _write_sc(l_sc, si, l_res, use_2d)
-            return
-
-        def _body_ref(k_idx: Any, _: None) -> None:
-            q_sub = _q_slice(si)
-            sk = pl.ds(k_idx * bkv_fixed, bkv_fixed)
-            o_new, l_new = _fixed_inner_step(
-                q_sub,
-                k_buf[sk, :],
-                v_buf[sk, :],
-                _read_sc(o_sc, si, use_2d),
-                _read_sc(l_sc, si, use_2d),
-                m_fixed,
-                score_scale=score_scale,
-                valid_len=None,
-                bkv_compute_in=cfg.bkv_compute_in,
-            )
-            _write_sc(o_sc, si, o_new, use_2d)
-            _write_sc(l_sc, si, l_new, use_2d)
-
-        _run_fori(0, n_sub, _body_ref, None, unroll=not cfg.roll_inner)
+        q_sub = _q_slice(si)
+        o_new, l_new = _fixed_inner_step(
+            q_sub,
+            k_buf[...],
+            v_buf[...],
+            _read_sc(o_sc, si, use_2d),
+            _read_sc(l_sc, si, use_2d),
+            m_fixed,
+            score_scale=score_scale,
+            valid_len=None,
+        )
+        _write_sc(o_sc, si, o_new, use_2d)
+        _write_sc(l_sc, si, l_new, use_2d)
 
     def _run_fixed_all() -> None:
         for si in range(num_sq):
@@ -540,7 +437,6 @@ def _compute_tail_block(
                     m_fixed,
                     score_scale=score_scale,
                     valid_len=None,
-                    bkv_compute_in=cfg.bkv_compute_in,
                 )
             elif full_t > 1:
                 if eff_sq <= 512:
@@ -560,7 +456,6 @@ def _compute_tail_block(
                             m_fixed,
                             score_scale=score_scale,
                             valid_len=None,
-                            bkv_compute_in=cfg.bkv_compute_in,
                         )
 
                     o_acc, l_acc = _run_fori(
@@ -582,7 +477,6 @@ def _compute_tail_block(
                             m_fixed,
                             score_scale=score_scale,
                             valid_len=None,
-                            bkv_compute_in=cfg.bkv_compute_in,
                         )
 
             if rem_t > 0:
@@ -598,7 +492,6 @@ def _compute_tail_block(
                     m_fixed,
                     score_scale=score_scale,
                     valid_len=valid_len,
-                    bkv_compute_in=0,
                 )
 
             _write_sc(o_sc, si, o_acc, use_2d)
@@ -682,7 +575,7 @@ def persistent_ring_flash_attention_uly_split_v4(
     tot_tail = sum(tail_lens)
     has_tail = tot_tail > 0
 
-    cfg = _resolve_v4_config(bsizes) if v4_config is None else v4_config
+    cfg = _resolve_v4_config() if v4_config is None else v4_config
     num_sq, eff_sq = _q_subtile_config(bq, cfg.sub_q)
 
     eff_rev_d2d = bool(rev_d2d) and (uly_axis is not None) and (uly_size == 2)
@@ -1073,12 +966,9 @@ def persistent_ring_flash_attention_uly_split_v4(
                     l_sc,
                     m_fixed,
                     bq=bq,
-                    bkv=bkv,
-                    bkv_fixed=cfg.fixed_bkv_compute,
                     num_sq=num_sq,
                     eff_sq=eff_sq,
                     score_scale=score_scale,
-                    cfg=cfg,
                 )
 
             _run_fori(0, total_kv_blocks, _unified_kv, None)
@@ -1166,7 +1056,7 @@ def persistent_ring_flash_attention_uly_split_v4(
                     l_sc,
                     m_fixed,
                     tot_tail=tot_tail,
-                    bkv_fixed=cfg.fixed_bkv_compute,
+                    bkv_fixed=bkv,
                     num_sq=num_sq,
                     eff_sq=eff_sq,
                     score_scale=score_scale,
@@ -1182,7 +1072,7 @@ def persistent_ring_flash_attention_uly_split_v4(
                     l_sc,
                     m_fixed,
                     tot_tail=tot_tail,
-                    bkv_fixed=cfg.fixed_bkv_compute,
+                    bkv_fixed=bkv,
                     num_sq=num_sq,
                     eff_sq=eff_sq,
                     score_scale=score_scale,
@@ -1217,7 +1107,7 @@ def persistent_ring_flash_attention_uly_split_v4(
                     l_sc,
                     m_fixed,
                     tot_tail=tot_tail,
-                    bkv_fixed=cfg.fixed_bkv_compute,
+                    bkv_fixed=bkv,
                     num_sq=num_sq,
                     eff_sq=eff_sq,
                     score_scale=score_scale,
@@ -1233,7 +1123,7 @@ def persistent_ring_flash_attention_uly_split_v4(
                     l_sc,
                     m_fixed,
                     tot_tail=tot_tail,
-                    bkv_fixed=cfg.fixed_bkv_compute,
+                    bkv_fixed=bkv,
                     num_sq=num_sq,
                     eff_sq=eff_sq,
                     score_scale=score_scale,
@@ -1560,7 +1450,7 @@ def ring_flash_attention_uly_split_v4(
         )
 
     eff_persistent = _env_flag(ATTN_V4_PERSISTENT_ENV, True)
-    cfg = _resolve_v4_config(bsizes) if v4_config is None else v4_config
+    cfg = _resolve_v4_config() if v4_config is None else v4_config
 
     q_bf16 = q.astype(jnp.bfloat16)
     k_bf16 = k.astype(jnp.bfloat16)

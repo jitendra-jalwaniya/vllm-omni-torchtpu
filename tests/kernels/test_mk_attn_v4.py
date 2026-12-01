@@ -226,15 +226,10 @@ def test_block_kv_override(monkeypatch):
 @pytest.mark.parametrize(
     "cfg_kwargs",
     [
-        {"sub_q": 0, "fixed_bkv_compute": 512, "roll_inner": True},
-        {"sub_q": 256, "fixed_bkv_compute": 256, "roll_inner": True},
-        {
-            "sub_q": 256,
-            "fixed_bkv_compute": 512,
-            "bkv_compute_in": 256,
-            "roll_inner": False,
-        },
-        {"sub_q": 0, "fixed_bkv_compute": 512, "inline_tail": False},
+        {"sub_q": 0, "roll_inner": True},
+        {"sub_q": 256, "roll_inner": True},
+        {"sub_q": 256, "roll_inner": False},
+        {"sub_q": 0, "inline_tail": False},
     ],
 )
 def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
@@ -243,9 +238,7 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
     cfg = _V4KernelConfig(
         inline_tail=cfg_kwargs.get("inline_tail", True),
         roll_inner=cfg_kwargs.get("roll_inner", True),
-        fixed_bkv_compute=cfg_kwargs["fixed_bkv_compute"],
         sub_q=cfg_kwargs["sub_q"],
-        bkv_compute_in=cfg_kwargs.get("bkv_compute_in", 0),
         fast_barrier=True,
         db_q_out=True,
         rev_d2d_safe_barrier=True,
