@@ -27,10 +27,7 @@ import torch.nn.functional as F
 from jax.sharding import Mesh, PartitionSpec
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
-from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
-    RING_FIXED_M_ENV,
-    ring_fixed_m_operands_from_stats,
-)
+from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import RING_FIXED_M_ENV
 from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import (
     qkv_rope_d2d_jax,
 )
