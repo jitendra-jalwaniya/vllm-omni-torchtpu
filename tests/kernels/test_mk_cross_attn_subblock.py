@@ -76,7 +76,7 @@ def _ref_cross_attn_subblock(
 
 @pytest.mark.parametrize("q_kn", [False, True])
 @pytest.mark.parametrize("o2_kn", [False, True])
-@pytest.mark.parametrize("ln2_mode", ["jax", "jax_fenced", "pallas"])
+@pytest.mark.parametrize("ln2_mode", ["jax", "pallas"])
 @pytest.mark.parametrize("kv_head_major", [True, False])
 @pytest.mark.parametrize("has_bias", [True, False])
 def test_cross_attn_subblock_bshd_parity(

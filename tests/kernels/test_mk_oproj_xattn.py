@@ -32,9 +32,7 @@ def _on_tpu() -> bool:
 
 def test_env_flag_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(ox.WAN_MK_OPROJ_XATTN_ENV, raising=False)
-    monkeypatch.delenv(ox.WAN_MK_OPROJ_REVA2A_ENV, raising=False)
     assert not ox.wan_mk_oproj_xattn_enabled()
-    assert not ox.wan_mk_oproj_reva2a_enabled()
 
     monkeypatch.setenv(ox.WAN_MK_OPROJ_XATTN_ENV, "1")
     assert ox.wan_mk_oproj_xattn_enabled()

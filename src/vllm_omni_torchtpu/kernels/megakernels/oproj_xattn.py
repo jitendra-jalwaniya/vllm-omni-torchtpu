@@ -25,7 +25,7 @@ Opt-in runtime hook (off by default):
   reverse-A2A, ``to_out_self`` and the gated residual1 as one ``jax_op``
   ending in ``MK-OPROJ-REVA2A`` (the QKV projection joins the same op when
   ``VLLM_OMNI_TPU_WAN_MK_QKV=1``). ``norm2 + attn2 + residual2`` stay on the
-  regular module path. ``VLLM_OMNI_TPU_WAN_MK_OPROJ_REVA2A=1`` is an alias.
+  regular module path.
 """
 
 from __future__ import annotations
@@ -56,24 +56,17 @@ NUM_LANES = 128
 LOG2_E = 1.4426950408889634
 DEFAULT_VMEM_LIMIT_BYTES = 58 * 1024 * 1024
 DEFAULT_BM = 512
-DEFAULT_BN = 512
-DEFAULT_BK = 1024
 LN_SUB_ROWS = 64
 
 _TN_DIM_NUMBERS = (((0,), (0,)), ((), ()))
 _KN_T_DIM_NUMBERS = (((0,), (1,)), ((), ()))  # (K, M) x (N, K) -> (M, N)
 
-WAN_MK_OPROJ_REVA2A_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_REVA2A"
 WAN_MK_OPROJ_XATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN"
 _BLOCK_PATCHED = "_tpu_wan_mk_oproj_xattn_patched"
 
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def wan_mk_oproj_reva2a_enabled() -> bool:
-    return _env_flag(WAN_MK_OPROJ_REVA2A_ENV)
 
 
 def wan_mk_oproj_xattn_enabled() -> bool:
@@ -95,18 +88,6 @@ def _choose_bm(seq_len: int, preferred_bm: int) -> int:
     if seq_len >= NUM_LANES and seq_len % NUM_LANES == 0:
         return NUM_LANES
     raise ValueError(f"seq_len ({seq_len}) must be a multiple of {NUM_LANES}")
-
-
-def _choose_block_dim(dim: int, preferred: int) -> int:
-    for cand in (preferred, 1280, 1024, 512, 256):
-        if (
-            cand >= 256
-            and cand % NUM_LANES == 0
-            and dim % cand == 0
-            and (cand // NUM_LANES) * NUM_LANES == cand
-        ):
-            return cand
-    raise ValueError(f"dim ({dim}) must be divisible by >=256 multiple of 128")
 
 
 def _dma_start(src: Any, dst: Any, sem: Any) -> None:
@@ -148,8 +129,6 @@ def _oproj_reva2a_kernel(
     dim: int,
     k_u: int,
     bm: int,
-    bn: int,
-    bk: int,
     uly_axis: str,
     weights_kn: bool = True,
 ) -> None:
@@ -161,7 +140,6 @@ def _oproj_reva2a_kernel(
     and accumulates ``(256, 256)`` FP32 tiles strictly in VREGs (zero VMEM
     accumulator spills).
     """
-    del bn, bk  # Fixed N-half=dim//2 and VREG sub-tiles (256x256).
     u = lax.axis_index(uly_axis)
     peer_u = 1 - u
     peer_id = {uly_axis: peer_u}
@@ -415,8 +393,6 @@ def oproj_reva2a_bhsd(
     weights_kn: bool = True,
     uly_axis: str = "uly",
     bm: int = DEFAULT_BM,
-    bn: int = DEFAULT_BN,
-    bk: int = DEFAULT_BK,
     collective_id: int = 7,
     vmem_limit_bytes: int | None = None,
     interpret: bool = False,
@@ -437,8 +413,6 @@ def oproj_reva2a_bhsd(
             f"MK-OPROJ-REVA2A expects uly=2 with out_ring=(2, {dim // 2}, S), got {out_ring.shape}"
         )
     eff_bm = _choose_bm(seq_len, bm)
-    eff_bn = _choose_block_dim(dim, bn)
-    eff_bk = _choose_block_dim(k_u, bk)
     n_m = seq_len // eff_bm
     vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
 
@@ -462,8 +436,6 @@ def oproj_reva2a_bhsd(
             dim=dim,
             k_u=k_u,
             bm=eff_bm,
-            bn=eff_bn,
-            bk=eff_bk,
             uly_axis=uly_axis,
             weights_kn=weights_kn,
         ),
@@ -502,7 +474,6 @@ def _oproj_xattn_ring_attn_reva2a_op(
     head_dim: int,
     qk_prescaled: bool,
     kv_seq_len: int | None,
-    has_precomputed_stats: bool,
     fuse_final_norm: bool,
     weights_kn: bool = True,
 ) -> Any:
@@ -525,7 +496,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
         q: jax.Array,
         k: jax.Array,
         v: jax.Array,
-        stats: jax.Array | None,
+        stats: jax.Array,
         w_o1: jax.Array,
         b_o1: jax.Array,
         x_res: jax.Array,
@@ -545,7 +516,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
             scale=scale,
             kv_seq_len=kv_seq_len,
             qk_prescaled=qk_prescaled,
-            precomputed_stats=stats[None] if stats is not None else None,
+            precomputed_stats=stats[None],
             fuse_final_norm=fuse_final_norm,
         )[0]
         s_local = q.shape[1]
@@ -560,93 +531,16 @@ def _oproj_xattn_ring_attn_reva2a_op(
             uly_axis="uly",
         )
 
-    tag = "_st" if has_precomputed_stats else ""
     op_name = (
         f"pallas::wan_mk_attn_reva2a_{outer_size}_{ring_size}_{uly_size}"
-        f"_{heads}_{head_dim}_{kv_seq_len or 0}{tag}_{int(weights_kn)}"
+        f"_{heads}_{head_dim}_{kv_seq_len or 0}_st_{int(weights_kn)}"
     )
 
-    if has_precomputed_stats:
-
-        def _body_st(
-            q: jax.Array,
-            k: jax.Array,
-            v: jax.Array,
-            stats: jax.Array,
-            w_o1: jax.Array,
-            b_o1: jax.Array,
-            x_res: jax.Array,
-            gate1: jax.Array,
-            scale: float,
-        ) -> jax.Array:
-            return _run(
-                q[0, 0, 0],
-                k[0, 0, 0],
-                v[0, 0, 0],
-                stats[0, 0, 0],
-                w_o1,
-                b_o1,
-                x_res[0, 0, 0],
-                gate1,
-                scale,
-            )[None, None, None]
-
-        def _fn_st(
-            q: jax.Array,
-            k: jax.Array,
-            v: jax.Array,
-            stats: jax.Array,
-            w_o1: jax.Array,
-            b_o1: jax.Array,
-            x_res: jax.Array,
-            gate1: jax.Array,
-            scale: float,
-        ) -> jax.Array:
-            return jax.shard_map(
-                functools.partial(_body_st, scale=scale),
-                mesh=mesh,
-                in_specs=(
-                    spec_qk,
-                    spec_qk,
-                    spec_qk,
-                    spec_2d,
-                    spec_rep,
-                    spec_rep,
-                    spec_2d,
-                    spec_rep,
-                ),
-                out_specs=spec_2d,
-                check_vma=False,
-            )(q, k, v, stats, w_o1, b_o1, x_res, gate1)
-
-        op = torch_pallas.jax_op(
-            op_name,
-            _fn_st,
-            mesh=mesh,
-            input_partition_specs=(
-                spec_qk,
-                spec_qk,
-                spec_qk,
-                spec_2d,
-                spec_rep,
-                spec_rep,
-                spec_2d,
-                spec_rep,
-                None,
-            ),
-            output_partition_specs=(spec_2d,),
-        )
-        op.register_fake(
-            lambda q, k, v, stats, w_o1, b_o1, x_res, gate1, scale: x_res.new_empty(
-                x_res.shape
-            )
-        )
-        return op
-
-    def _body(
+    def _body_st(
         q: jax.Array,
         k: jax.Array,
         v: jax.Array,
+        stats: jax.Array,
         w_o1: jax.Array,
         b_o1: jax.Array,
         x_res: jax.Array,
@@ -657,7 +551,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
             q[0, 0, 0],
             k[0, 0, 0],
             v[0, 0, 0],
-            None,
+            stats[0, 0, 0],
             w_o1,
             b_o1,
             x_res[0, 0, 0],
@@ -665,10 +559,11 @@ def _oproj_xattn_ring_attn_reva2a_op(
             scale,
         )[None, None, None]
 
-    def _fn(
+    def _fn_st(
         q: jax.Array,
         k: jax.Array,
         v: jax.Array,
+        stats: jax.Array,
         w_o1: jax.Array,
         b_o1: jax.Array,
         x_res: jax.Array,
@@ -676,12 +571,13 @@ def _oproj_xattn_ring_attn_reva2a_op(
         scale: float,
     ) -> jax.Array:
         return jax.shard_map(
-            functools.partial(_body, scale=scale),
+            functools.partial(_body_st, scale=scale),
             mesh=mesh,
             in_specs=(
                 spec_qk,
                 spec_qk,
                 spec_qk,
+                spec_2d,
                 spec_rep,
                 spec_rep,
                 spec_2d,
@@ -689,16 +585,17 @@ def _oproj_xattn_ring_attn_reva2a_op(
             ),
             out_specs=spec_2d,
             check_vma=False,
-        )(q, k, v, w_o1, b_o1, x_res, gate1)
+        )(q, k, v, stats, w_o1, b_o1, x_res, gate1)
 
     op = torch_pallas.jax_op(
         op_name,
-        _fn,
+        _fn_st,
         mesh=mesh,
         input_partition_specs=(
             spec_qk,
             spec_qk,
             spec_qk,
+            spec_2d,
             spec_rep,
             spec_rep,
             spec_2d,
@@ -708,10 +605,11 @@ def _oproj_xattn_ring_attn_reva2a_op(
         output_partition_specs=(spec_2d,),
     )
     op.register_fake(
-        lambda q, k, v, w_o1, b_o1, x_res, gate1, scale: x_res.new_empty(x_res.shape)
+        lambda q, k, v, stats, w_o1, b_o1, x_res, gate1, scale: x_res.new_empty(
+            x_res.shape
+        )
     )
     return op
-
 
 @functools.cache
 def _mk_qkv_attn_reva2a_op(
@@ -729,18 +627,12 @@ def _mk_qkv_attn_reva2a_op(
     o1_weights_kn: bool,
 ) -> Any:
     """One ``jax_op``: ``qkv_rope_d2d`` + ``ring_attn`` + ``oproj_reva2a``."""
-    import inspect
     from torch_tpu._internal import pallas as torch_pallas
 
     from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
         ring_flash_attention_uly_split_bhsd,
     )
     from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import qkv_rope_d2d_jax
-
-    supports_exchanged_stats = (
-        "precomputed_stats_already_uly_exchanged"
-        in inspect.signature(ring_flash_attention_uly_split_bhsd).parameters
-    )
 
     mesh = cast(Any, torch).tpu.pallas.get_pallas_mesh(
         axis_names=("batch", "ring", "uly"),
@@ -812,23 +704,19 @@ def _mk_qkv_attn_reva2a_op(
             k_bhsd = k_u[0].reshape(heads, s_local, head_dim)
             v_bhsd = v_u[0].reshape(heads, s_local, head_dim)
             st_bhsd = st_u[0].reshape(heads, 2 * head_dim)
-            attn_kwargs: dict[str, Any] = {
-                "uly_size": uly_size,
-                "ring_axis": "ring",
-                "uly_axis": "uly",
-                "scale": softmax_scale,
-                "kv_seq_len": kv_seq_len,
-                "qk_prescaled": prescale,
-                "precomputed_stats": st_bhsd[None],
-                "fuse_final_norm": fuse_final_norm,
-            }
-            if supports_exchanged_stats:
-                attn_kwargs["precomputed_stats_already_uly_exchanged"] = True
             out_ring = ring_flash_attention_uly_split_bhsd(
                 q_bhsd[None],
                 k_bhsd[None],
                 v_bhsd[None],
-                **attn_kwargs,
+                uly_size=uly_size,
+                ring_axis="ring",
+                uly_axis="uly",
+                scale=softmax_scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=prescale,
+                precomputed_stats=st_bhsd[None],
+                precomputed_stats_already_uly_exchanged=True,
+                fuse_final_norm=fuse_final_norm,
             )[0].reshape(uly_size, (heads // uly_size) * head_dim, s_local)
             out = oproj_reva2a_bhsd(
                 out_ring,
@@ -943,9 +831,7 @@ def _get_linear_weight_and_bias(
 
 def patch_wan_mk_oproj_xattn() -> None:
     """Install the opt-in output-projection hook on ``WanTransformerBlock``."""
-    use_reva2a = wan_mk_oproj_reva2a_enabled()
-    use_full = wan_mk_oproj_xattn_enabled()
-    if not (use_reva2a or use_full):
+    if not wan_mk_oproj_xattn_enabled():
         return
 
     from vllm_omni.diffusion.attention.backends.abstract import (
@@ -960,8 +846,6 @@ def patch_wan_mk_oproj_xattn() -> None:
     current = WanTransformerBlock.forward
     if getattr(current, _BLOCK_PATCHED, False):
         return
-
-    logged_first = False
 
     def _mk_oproj_xattn_block_forward(
         self: Any,
@@ -1038,10 +922,8 @@ def patch_wan_mk_oproj_xattn() -> None:
         )
 
         used_reva2a = False
-        o1_kn: bool | None = None
         if (
-            (use_reva2a or use_full)
-            and hidden_states.device.type == "tpu"
+            hidden_states.device.type == "tpu"
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.ndim == 3
             and hidden_states.shape[0] == 1
@@ -1153,7 +1035,6 @@ def patch_wan_mk_oproj_xattn() -> None:
                     else:
                         qkv, _ = self.attn1.to_qkv(norm_hidden_states)
                         stats_op = rope_mod._qkv_norm_rope_bhsd_stats_op(
-                            rope_mod._wan_qkv_stats_block_rows(),
                             prescaled=prescale,
                         )
                         if prescale:
@@ -1187,7 +1068,6 @@ def patch_wan_mk_oproj_xattn() -> None:
                             self.attn1.head_dim,
                             prescale,
                             kv_seq_len,
-                            True,
                             True,
                             weights_kn=bool(o1_kn),
                         )
@@ -1239,17 +1119,6 @@ def patch_wan_mk_oproj_xattn() -> None:
             + self.attn2(norm_hidden_states, encoder_hidden_states, None)
         ).type_as(hidden_states)
 
-        nonlocal logged_first
-        if not logged_first and hidden_states.shape[1] >= 1024:
-            logged_first = True
-            logger.info(
-                "MK-OPROJ-XATTN first block: shape=%s reva2a=%s (o1_kn=%s, mk_qkv=%s)",
-                tuple(hidden_states.shape),
-                used_reva2a,
-                o1_kn,
-                use_mk_qkv,
-            )
-
         norm_hidden_states = self.norm3(
             hidden_states, c_scale_msa, c_shift_msa
         ).type_as(hidden_states)
@@ -1272,7 +1141,4 @@ def patch_wan_mk_oproj_xattn() -> None:
 
     setattr(_mk_oproj_xattn_block_forward, _BLOCK_PATCHED, True)
     WanTransformerBlock.forward = _mk_oproj_xattn_block_forward
-    logger.info(
-        "Applied TPU patch: MK-OPROJ-XATTN (reva2a=%s).",
-        use_reva2a or use_full,
-    )
+    logger.info("Applied TPU patch: MK-OPROJ-XATTN.")
