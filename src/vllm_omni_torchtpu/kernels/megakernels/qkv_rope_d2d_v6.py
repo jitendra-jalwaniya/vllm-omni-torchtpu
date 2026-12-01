@@ -11,11 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Track C v6 balanced cross-stage overlapped N-outer Pallas megakernel.
+"""Balanced cross-stage overlapped N-outer Pallas QKV+RoPE+D2D megakernel.
 
-Optimizes v5 via LLO MRI (TPU v7x):
-  - List-schedule LLO (XLA_TPU_FORCE_LP_LLO_SCHEDULER off) to restore 5-cycle
-    MXU lockstep in Q1..V1 and cut RA VREG pressure.
+TPU v7x kernel scheduling and tiling design:
+  - Uses default list-scheduling LLO (XLA_TPU_FORCE_LP_LLO_SCHEDULER off) to
+    maintain 5-cycle MXU lockstep in Q1..V1 and reduce RA VREG pressure.
   - Asymmetric K tiling: BK=2560 in LN1+Q0 (smaller live window alongside
     LN1) and full-K BK=5120 in Q1..V1 (zero inter-K accumulator VREG adds).
   - Chunked row-masked V_absmax + (8, 128) sublane-deferred max reductions in
@@ -34,7 +34,20 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from .qkv_rope_d2d import _broadcast_1_to_m, _pad_heads_8, _vpu_row_sum
-from .qkv_rope_d2d_v4 import _choose_h_grp
+
+
+def _choose_h_grp(h_part: int, rows: int, override: int | None = None) -> int:
+    if override is not None and override > 0 and h_part % override == 0:
+        return override
+    # Aim for 512 rows per RoPE dot (EP_ROWS=256, H_GRP=2) to halve ps_reg pushes.
+    min_grp = min(h_part, max(1, (512 + rows - 1) // rows))
+    for cand in (2, 4, 8, 1):
+        if cand >= min_grp and h_part % cand == 0:
+            return cand
+    for cand in range(min_grp, h_part + 1):
+        if h_part % cand == 0:
+            return cand
+    return 1
 
 
 def _choose_bk_candidates(dim: int, candidates: tuple[int, ...]) -> int:
@@ -75,7 +88,6 @@ def _run_qkv_rope_d2d_pallas_v6(
     wk_p_arr: jax.Array,
     cos_pad: jax.Array,
     sin_pad: jax.Array,
-    pair_swap: jax.Array,
     *,
     batch: int,
     seq_local: int,
@@ -93,8 +105,7 @@ def _run_qkv_rope_d2d_pallas_v6(
     collective_id: int,
     interpret: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """JIT-compiled Track C v6 balanced cross-stage N-outer Pallas launcher."""
-    del pair_swap  # v6 always uses gather-based RoPE.
+    """JIT-compiled balanced cross-stage N-outer Pallas QKV+RoPE+D2D launcher."""
     heads = d_model // head_dim
     h_part = heads // 2
     n_part = h_part * head_dim
