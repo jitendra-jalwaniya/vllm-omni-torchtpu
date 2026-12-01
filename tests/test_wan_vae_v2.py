@@ -178,23 +178,6 @@ def test_native_spatial_pad_zero_ulp_cpu_parity(monkeypatch):
             else [None] * world_size
         )
 
-        # Deterministic rank-0..3 simulation of all_gather_into_tensor.
-        def _sim_halo(mod_list, fn):
-            outs = []
-            for r in range(world_size):
-                monkeypatch.setattr(
-                    wan_spatial_shard, "_rank_world", lambda _g, rk=r: (rk, world_size)
-                )
-
-                # Build synthetic pre-edges from the shard input.
-                def _fake_ag(out_t, local_t, group=None):
-                    # Collect across ranks using pre-computed slice when single-rank
-                    # test feeds identical edges per call.
-                    pass
-
-                outs.append(fn(mod_list[r], r))
-            return outs
-
         # Test against unsharded reference via real full tensor + shard equivalence.
         full_x = torch.cat(shards_x, dim=dim)
         full_cache = torch.cat(shards_cache, dim=dim) if use_cache else None
