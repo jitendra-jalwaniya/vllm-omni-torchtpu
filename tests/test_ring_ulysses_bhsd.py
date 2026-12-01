@@ -235,7 +235,7 @@ def test_fused_2d_ring_ulysses_outlier_head_and_large_v_fallback() -> None:
 
 
 def test_fused_2d_ring_ulysses_symmetric_per_ring_shard_padding() -> None:
-    """Symmetric per-ring-shard F5b padding masks pad keys & excludes pad rows."""
+    """Symmetric per-ring-shard padding masks pad keys & excludes pad rows."""
     rng = np.random.default_rng(888)
     outer, ring, uly = 2, 2, 2
     shard_real, pad_per_ring, heads, head_dim = 24, 8, 8, 32

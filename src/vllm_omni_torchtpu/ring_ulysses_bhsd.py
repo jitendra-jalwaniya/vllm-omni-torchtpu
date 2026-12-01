@@ -31,7 +31,7 @@ separate PyTorch Ulysses all-to-alls + BSHD<->BHSD ``swapaxes`` glue around
 3. Runs ``ring_flash_attention_bhsd`` directly in BHSD (no ``swapaxes`` in or
    out), supporting fixed-m ``_accumulate_scan`` / hybrid ``_lse_scan``,
    ``qk_prescaled=True``, and symmetric per-ring-shard ``kv_seq_len`` padding
-   (F5b ``37,800`` on ``37,888``).
+   (e.g. ``37,800`` valid keys on ``37,888``).
 4. Reverses Ulysses via ``jax.lax.all_to_all(out, "uly", split_axis=1,
    concat_axis=0, tiled=True)`` (still keeping ``D = 128`` minor, never
    splitting across the lane axis) and emits ``(1, S_local, H * D)`` for

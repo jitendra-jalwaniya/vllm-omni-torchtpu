@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""8-device CPU Mosaic TPU tests for Track A3 (`attn_v4`) & Track C+D hooks."""
+"""8-device CPU Mosaic TPU tests for `attn_v4` and its dispatch hooks."""
 
 from __future__ import annotations
 
@@ -476,7 +476,7 @@ def test_v4_rev_d2d_two_consecutive_calls_race_free():
 
 
 def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
-    # Track C+D interop: precomputed_stats_already_uly_exchanged + dispatch.
+    # precomputed_stats_already_uly_exchanged + dispatch.
     q, k, v = _make_qkv(heads=2, seed=41)
     qkv_sc = q * (1.0 / math.sqrt(D) * math.log2(math.e))
 
@@ -534,7 +534,7 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     assert float(jnp.max(jnp.abs(res[..., 0:2, :]))) == 0.0
     assert bool(jnp.all(res[..., 2:3, :] == 1.0))
 
-    # Verify default-OFF and Track D hook in ring_ulysses_bhsd + ring_attention.
+    # Verify default-OFF and the dispatch hooks in ring_ulysses_bhsd + ring_attention.
     assert attn_v4_enabled() is False
     monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4", "1")
     monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_REV_D2D", "1")
@@ -560,7 +560,7 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     assert "_v4" in str(getattr(op_v4_qx, "name", op_v4_qx)) or callable(op_v4_qx)
 
     # Verify dispatch through ring_flash_attention_uly_split_bhsd when ATTN_V4=1
-    # forces rev_d2d=False (keeping (B, U*H_u, D, S_local) for Track D) and
+    # forces rev_d2d=False (keeping (B, U*H_u, D, S_local) for the o-proj kernel) and
     # consumes precomputed_stats_already_uly_exchanged=True cleanly.
     ip_fast = pltpu.InterpretParams(detect_races=False)
     ref = _baseline_3d(qkv_sc, k, v, qk_prescaled=True)

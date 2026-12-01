@@ -11,34 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Track A3 (`ATTN_V4`): Persistent 2-hop Ulysses-split ring attention megakernel.
+"""Persistent two-hop Ulysses-split ring attention megakernel (``ATTN_V4``).
 
-Opt-in with ``VLLM_OMNI_TPU_ATTN_V4=1`` (default OFF -> exact baseline parity).
+Opt-in with ``VLLM_OMNI_TPU_ATTN_V4=1`` (default off, so
+``ring_flash_attention_uly_split_bhsd`` runs unchanged).
 
-Improvements over ``attn_v3`` (Track A2) targeting TPU v7x self-attention bottlenecks:
-1. Inline-tail DMA when all ``tail_lens`` are divisible by ``NUM_SUBLANES`` (8):
-   eliminates external ``_pad_and_concat_tails`` XLA kernels, tail HBM buffers,
-   and separate remote tail copies/waits.
-2. Zero-branch inner KV loop (``SPLIT_UK=1``): statically splits ``uk`` over
-   ``range(uly_size)`` with rolled ``lax.fori_loop(0, full_tiles - 1)`` and a
-   statically peeled final full tile, eliminating inner ``//``, ``%``, and
-   ``@pl.when`` branches while maintaining continuous double-buffered DMA across
-   ``uk=0 -> uk=1 -> tail``.
-3. Configurable register-tiling & hoisted Q loads: configurable
-   ``FIXED_BKV_COMPUTE`` (default 512), ``ONLINE_BKV_COMPUTE`` (default 256),
-   ``SUB_Q`` (optional Q sub-tiling inside VMEM), optional inner register-slice
-   step ``BKV_COMPUTE_IN``, and rolled inner ``k_idx`` ``lax.fori_loop`` to cut
-   VREG spills cleanly on both fixed-m (``branch_1``) and hybrid (``branch_0``).
-4. Persistent 2-hop hybrid ``branch_0`` (``PERSISTENT_BRANCH0=1``): replaces the
-   ``2x vmap + XLA ppermute + partial_to_lse/merge_partials`` fallback with a
-   single persistent 2-hop kernel carrying ``(o_sc, m_sc, l_sc)`` across hops in
-   VMEM and supporting both per-head ``(2, H)`` and per-``(h, qi)`` Q-tile
-   ``per_tile_mk`` ``(2, U*H_u, q_tiles)`` adaptive fixed/online dispatch.
-5. Seamless Track C+D composition: accepts
-   ``precomputed_stats_already_uly_exchanged`` and ``fuse_final_norm`` while
-   forcing ``rev_d2d=False`` via ``ring_flash_attention_uly_split_bhsd``
-   (plus an explicit Ulysses entry barrier + safe device barrier for standalone
-   ``REV_D2D=1``).
+For ``ring_size == 2`` a single ``pallas_call`` computes both ring hops: the
+peer's K/V shards are fetched with in-kernel remote DMAs that overlap hop-0
+compute, the ``(o, l)`` accumulators stay in VMEM across both hops, and the
+final normalization is fused, so no partial outputs round-trip through HBM.
+When every head passes the fixed-m gate the kernel runs the fixed-m update;
+otherwise ``ring_flash_attention_uly_split_v4`` falls back to two residual
+splash calls merged with ``partial_to_lse`` / ``merge_partials``.
+
+Ragged Ulysses tails whose lengths are ``NUM_SUBLANES``-aligned are DMA'd
+inline into the next KV slot; other tails go through padded tail buffers.
+
+``precomputed_stats_already_uly_exchanged`` lets callers that already did the
+Ulysses exchange (the fused QKV and o-proj megakernels) pass their fixed-m
+statistics straight through.
 """
 
 from __future__ import annotations
@@ -105,7 +96,7 @@ ATTN_V4_BLOCK_KV_ENV = "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV"
 
 # 8 x 2304 = 18432 = 9 x 2048: WAN 2.2 720p (s_local=18944) keeps the exact same
 # main/tail split with one fewer KV block per Ulysses shard, which removes one
-# MXU pipeline fill/drain per block (Stage 3b v7x: -0.23 ms/call, p=0.006).
+# MXU pipeline fill/drain per shard (about -0.23 ms per call on v7x).
 DEFAULT_V4_BLOCK_KV = 2304
 # VMEM guard: bkv=3072 at bq=4736 exhausts 64 MiB VMEM on register-spill slots.
 _MAX_V4_SCORE_TILE = 4736 * 2304
@@ -2100,7 +2091,7 @@ def ring_flash_attention_uly_split_v4(
     interpret: Any = False,
     v4_config: _V4KernelConfig | None = None,
 ) -> jax.Array:
-    """Drop-in Track A3 replacement for ``ring_flash_attention_uly_split_bhsd``."""
+    """Drop-in replacement for ``ring_flash_attention_uly_split_bhsd``."""
     del fuse_final_norm  # v4 always fuses final normalization in VMEM.
     ring_size = lax.axis_size(ring_axis)
     _, _, s_local, head_dim = q.shape

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Numerics tests for the diffusion flash-attention Pallas kernel and G5 variants."""
+"""Numerics tests for the diffusion flash-attention Pallas kernel and its variants."""
 
 import math
 
@@ -68,7 +68,7 @@ def _on_tpu() -> bool:
 @pytest.mark.parametrize("uniform", [False, True])
 @pytest.mark.parametrize("prescale", [False, True])
 def test_g5_variants_cpu_interpret(uniform, prescale):
-    """CPU Pallas-interpret verification of G5 single-body & prescale numerics."""
+    """CPU Pallas-interpret verification of single-body & prescale numerics."""
     # Use kv_len=2113 (>2048 so fixed-m triggers, ragged 2113 % 8 != 0) and 2112.
     for q_len, kv_len in [(300, 2113), (300, 2112)]:
         q, k, v = _inputs(1, q_len, kv_len, 2, 2, 128, seed=7)

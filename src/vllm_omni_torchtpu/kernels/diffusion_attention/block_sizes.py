@@ -18,7 +18,7 @@ Given a sequence length and the TPU hardware spec, this derives the
 (``kernel.flash_attention_bshd``) with no on-device sweep.
 
 By default, behaviour matches ``vllm_torchtpu``'s calibrated autotuner. Two
-opt-in environment switches allow testing G5 block_q restructurings:
+opt-in environment switches allow testing ``block_q`` restructurings:
 
 - ``VLLM_OMNI_TPU_ATTN_ZERO_Q_PAD=1``: in ``fixedm`` mode, searches
   ``spec.num_lanes``-aligned (128) ``block_q`` up to physical VMEM (less
