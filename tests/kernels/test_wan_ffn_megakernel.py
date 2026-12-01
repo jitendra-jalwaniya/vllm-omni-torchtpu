@@ -74,6 +74,13 @@ def _import_wan_ffn_megakernel() -> Any:
     return wan_ffn_megakernel
 
 
+@pytest.fixture
+def _pin_jax_cpu():
+    """Pin Pallas CPU-interpret rounding tests to the JAX CPU backend."""
+    with jax.default_device(jax.local_devices(backend="cpu")[0]):
+        yield
+
+
 def _bf16_jax(rng: np.random.Generator, shape: tuple[int, ...], scale: float = 1.0):
     return jnp.asarray(
         rng.standard_normal(shape, dtype=np.float32) * scale, dtype=jnp.bfloat16
@@ -241,6 +248,7 @@ def _tiled_dot_f32(a: jax.Array, w_kn: jax.Array, bk: int) -> jax.Array:
     return acc
 
 
+@pytest.mark.usefixtures("_pin_jax_cpu")
 @pytest.mark.parametrize("chunk_packed", [False, True])
 @pytest.mark.parametrize("batch", [1, 2])
 def test_wan_ffn_dn_v2_bf16_and_f32_gate_bit_exact(chunk_packed: bool, batch: int):
@@ -487,6 +495,7 @@ def test_check_cfg_rejects_bad_values():
     )
 
 
+@pytest.mark.usefixtures("_pin_jax_cpu")
 @pytest.mark.parametrize("n_m", [1, 3])
 @pytest.mark.parametrize("gate_dtype", [jnp.bfloat16, jnp.float32])
 def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any):
@@ -575,6 +584,7 @@ def test_wan_ffn_dn_v2_prefetch_rejects_bad_weight_shape():
         )
 
 
+@pytest.mark.usefixtures("_pin_jax_cpu")
 def test_wan_ffn_dn_v2_sub512_tiling_bit_exact():
     rng = np.random.default_rng(17)
     seq_len, dim, ffn_dim = 512, 512, 256
@@ -648,6 +658,7 @@ def test_nouter_cfg_smart_defaults(monkeypatch: pytest.MonkeyPatch):
     assert cfg_mo.lp_scheduler is False
 
 
+@pytest.mark.usefixtures("_pin_jax_cpu")
 @pytest.mark.parametrize("one_pass_norm", [False, True])
 @pytest.mark.parametrize("snake_up", [False, True])
 @pytest.mark.parametrize("f32_bias_up", [False, True])
