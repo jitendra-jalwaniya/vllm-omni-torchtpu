@@ -303,10 +303,12 @@ def test_sp_frame_sliced_patch_embed_parity_and_fallback(
             torch.testing.assert_close(out_full, ref_no_sp, atol=0.0, rtol=0.0)
 
         # Verify vllm Conv3dLayer (used by WanTransformer3DModel.patch_embedding).
-        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
         from vllm.model_executor.layers.conv import Conv3dLayer
 
-        with set_current_vllm_config(VllmConfig()):
+        with set_current_vllm_config(
+            VllmConfig(device_config=DeviceConfig(device="cpu"))
+        ):
             c3d = Conv3dLayer(
                 4,
                 16,
