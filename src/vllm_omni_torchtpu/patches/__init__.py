@@ -144,11 +144,6 @@ def apply_omni_model_specific_patches() -> None:
     )
 
     patch_wan_mk_oproj_xattn()
-    # Opt-in (VLLM_OMNI_TPU_WAN_FUSED_CROSS_ATTN); registered before KV cache
-    # so cached cross-KV runs outer on cache hits while delegating query+attn.
-    from vllm_omni_torchtpu.wan_fused_cross_attn import patch_wan_fused_cross_attn
-
-    patch_wan_fused_cross_attn()
     # Opt-in (VLLM_OMNI_TPU_WAN_CACHE_CROSS_ATTN_KV); a no-op when unset.
     # Registered before _patch_wan_cross_attn_norm_opt so optional to_q
     # barriers wrap outside cached cross-attention forward.
