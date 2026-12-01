@@ -70,7 +70,6 @@ NUM_LANES = 128
 
 ATTN_V4_ENV = "VLLM_OMNI_TPU_ATTN_V4"
 ATTN_V4_INLINE_TAIL_ENV = "VLLM_OMNI_TPU_ATTN_V4_INLINE_TAIL"
-ATTN_V4_HOIST_Q_ENV = "VLLM_OMNI_TPU_ATTN_V4_HOIST_Q"
 ATTN_V4_ROLL_INNER_ENV = "VLLM_OMNI_TPU_ATTN_V4_ROLL_INNER"
 ATTN_V4_FIXED_BKV_COMPUTE_ENV = "VLLM_OMNI_TPU_ATTN_V4_FIXED_BKV_COMPUTE"
 ATTN_V4_SUB_Q_ENV = "VLLM_OMNI_TPU_ATTN_V4_SUB_Q"
@@ -174,7 +173,6 @@ def attn_v4_rev_d2d_t_enabled() -> bool:
 @dataclass(frozen=True)
 class _V4KernelConfig:
     inline_tail: bool
-    hoist_q: bool
     roll_inner: bool
     fixed_bkv_compute: int
     sub_q: int
@@ -247,7 +245,6 @@ def _resolve_v4_config(
     bsizes: BlockSizes,
     *,
     inline_tail: bool | None = None,
-    hoist_q: bool | None = None,
     roll_inner: bool | None = None,
     fixed_bkv_compute: int | None = None,
     sub_q: int | None = None,
@@ -275,9 +272,6 @@ def _resolve_v4_config(
             _env_flag(ATTN_V4_INLINE_TAIL_ENV, True)
             if inline_tail is None
             else bool(inline_tail)
-        ),
-        hoist_q=(
-            _env_flag(ATTN_V4_HOIST_Q_ENV, False) if hoist_q is None else bool(hoist_q)
         ),
         roll_inner=(
             _env_flag(ATTN_V4_ROLL_INNER_ENV, False)
@@ -431,10 +425,9 @@ def _compute_kv_block(
         return q_buf[...] if use_2d else q_buf[pl.ds(si * eff_sq, eff_sq), :]
 
     def _run_sub_fixed(si: int) -> None:
-        q_hoisted = _q_slice(si) if cfg.hoist_q else None
         n_sub = bkv // bkv_fixed
         if n_sub == 1:
-            q_sub = q_hoisted if q_hoisted is not None else _q_slice(si)
+            q_sub = _q_slice(si)
             o_new, l_new = _fixed_inner_step(
                 q_sub,
                 k_buf[...],
@@ -454,7 +447,7 @@ def _compute_kv_block(
 
             def _body_carry(k_idx: Any, carry: tuple[jax.Array, jax.Array]):
                 o_acc, l_acc = carry
-                q_sub = q_hoisted if q_hoisted is not None else _q_slice(si)
+                q_sub = _q_slice(si)
                 sk = pl.ds(k_idx * bkv_fixed, bkv_fixed)
                 return _fixed_inner_step(
                     q_sub,
@@ -480,7 +473,7 @@ def _compute_kv_block(
             return
 
         def _body_ref(k_idx: Any, _: None) -> None:
-            q_sub = q_hoisted if q_hoisted is not None else _q_slice(si)
+            q_sub = _q_slice(si)
             sk = pl.ds(k_idx * bkv_fixed, bkv_fixed)
             o_new, l_new = _fixed_inner_step(
                 q_sub,

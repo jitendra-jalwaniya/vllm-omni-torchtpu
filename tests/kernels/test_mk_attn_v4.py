@@ -242,7 +242,6 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
     ref = _baseline_3d(q, k, v)
     cfg = _V4KernelConfig(
         inline_tail=cfg_kwargs.get("inline_tail", True),
-        hoist_q=True,
         roll_inner=cfg_kwargs.get("roll_inner", True),
         fixed_bkv_compute=cfg_kwargs["fixed_bkv_compute"],
         sub_q=cfg_kwargs["sub_q"],
