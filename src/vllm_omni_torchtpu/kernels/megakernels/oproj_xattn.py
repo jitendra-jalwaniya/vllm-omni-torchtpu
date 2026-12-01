@@ -725,9 +725,6 @@ def _mk_qkv_attn_reva2a_op(
     fuse_final_norm: bool,
     block_rows: int,
     m_sub: int,
-    k_chunk: int,
-    n_sub: int,
-    weight_layout: str,
     qkv_weights_kn: bool,
     o1_weights_kn: bool,
 ) -> Any:
@@ -808,9 +805,6 @@ def _mk_qkv_attn_reva2a_op(
                 prescale=prescale,
                 block_rows=block_rows,
                 m_sub=m_sub,
-                k_chunk=k_chunk,
-                n_sub=n_sub,
-                weight_layout=weight_layout,
                 weights_kn=qkv_weights_kn,
             )
             s_local = x_s.shape[4]
@@ -1014,7 +1008,8 @@ def patch_wan_mk_oproj_xattn() -> None:
         use_mk_qkv = False
         try:
             from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import (
-                _mk_qkv_tiling,
+                DEFAULT_BLOCK_ROWS,
+                DEFAULT_M_SUB,
                 _resolve_to_qkv_kn,
                 can_use_mk_qkv,
                 wan_mk_qkv_enabled,
@@ -1115,9 +1110,6 @@ def patch_wan_mk_oproj_xattn() -> None:
                         s_local, ring_size=ring_size, uly_size=uly_size
                     )
                     if use_mk_qkv:
-                        block_rows, m_sub, k_chunk, n_sub, weight_layout = (
-                            _mk_qkv_tiling()
-                        )
                         qkv_weights_kn = bool(
                             _resolve_to_qkv_kn(self.attn1.to_qkv, hidden_states.shape[2])
                         )
@@ -1130,11 +1122,8 @@ def patch_wan_mk_oproj_xattn() -> None:
                             prescale,
                             kv_seq_len,
                             True,
-                            block_rows,
-                            m_sub,
-                            k_chunk,
-                            n_sub,
-                            weight_layout,
+                            DEFAULT_BLOCK_ROWS,
+                            DEFAULT_M_SUB,
                             qkv_weights_kn,
                             bool(o1_kn),
                         )
