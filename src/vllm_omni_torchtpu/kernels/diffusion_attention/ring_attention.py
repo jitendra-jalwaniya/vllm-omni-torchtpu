@@ -44,7 +44,6 @@ from jax import lax
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.block_sizes import detect_spec
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
-    ATTN_PRESCALE_ENV,
     FIXED_M_SAFE_BOUND,
     LOG2_E,
     LSE_EPS,
@@ -457,9 +456,7 @@ def ring_flash_attention_bhsd(
     eff_fixed_m = (
         _env_flag(RING_FIXED_M_ENV) if use_fixed_m is None else bool(use_fixed_m)
     )
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     kv_orig_len = kv_seq_len if kv_seq_len is not None else k.shape[2]
     if (
         eff_fixed_m
@@ -854,9 +851,7 @@ def ring_flash_attention_uly_split_bhsd(
                 interpret=interpret,
             )
 
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     if use_prescale:
         score_scale = 1.0
     else:

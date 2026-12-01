@@ -106,15 +106,17 @@ def test_zero_q_pad_and_block_q_override(monkeypatch):
     }
     monkeypatch.delenv(bs.ATTN_ZERO_Q_PAD_ENV)
 
-    monkeypatch.setenv(bs.ATTN_BLOCK_Q_ENV, "4736")
-    assert bs.autotune_block_sizes(75600, 128, 2, spec, 75600, "fixedm") == {
+    assert bs.autotune_block_sizes(
+        75600, 128, 2, spec, 75600, "fixedm", block_q_override=4736
+    ) == {
         "block_q": 4736,
         "block_kv": 2048,
         "block_kv_compute": 2048,
     }
     # Infeasible block_q falls back safely to autotuned size.
-    monkeypatch.setenv(bs.ATTN_BLOCK_Q_ENV, "7680")
-    assert bs.autotune_block_sizes(75600, 128, 2, spec, 75600, "fixedm") == {
+    assert bs.autotune_block_sizes(
+        75600, 128, 2, spec, 75600, "fixedm", block_q_override=7680
+    ) == {
         "block_q": 3840,
         "block_kv": 2048,
         "block_kv_compute": 2048,

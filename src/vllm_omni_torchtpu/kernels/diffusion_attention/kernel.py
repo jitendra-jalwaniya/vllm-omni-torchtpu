@@ -21,16 +21,10 @@ Opt-in environment switches (all off by default):
 - ``VLLM_OMNI_TPU_ATTN_UNIFORM_FIXED_M=1``: compile a branch-free fixed-m
   kernel (including the ragged last KV block) dispatched via ``jax.lax.cond``
   with a clean single-body online fallback.
-- ``VLLM_OMNI_TPU_ATTN_DISABLE_BOUNDS_CHECKS=1``: set
-  ``disable_bounds_checks=True`` on ``pltpu.CompilerParams`` when sequence
-  lengths are ``NUM_SUBLANES``-aligned.
-- ``VLLM_OMNI_TPU_ATTN_SKIP_DEVICE_BARRIER=1``: set
-  ``skip_device_barrier=True`` on ``pltpu.CompilerParams``.
-- ``VLLM_OMNI_TPU_ATTN_FAST_COMPILER_PARAMS=1``: enables both compiler flags.
-- ``VLLM_OMNI_TPU_ATTN_PRESCALE=1``: treat ``(query, key)`` as already scaled by
-  ``scale * LOG2_E`` so ``fixed_m_operands`` and the hot loop drop score scaling.
-- ``VLLM_OMNI_TPU_ATTN_COST_ESTIMATE=1``: attach ``pl.CostEstimate`` to the
-  Pallas call for XLA scheduler accounting.
+- ``VLLM_OMNI_TPU_ATTN_FAST_COMPILER_PARAMS=1``: sets
+  ``disable_bounds_checks=True`` (when sequence lengths are
+  ``NUM_SUBLANES``-aligned) and ``skip_device_barrier=True`` on
+  ``pltpu.CompilerParams``.
 """
 
 import functools
@@ -69,11 +63,7 @@ RING_LSE_INIT = -1e30
 LSE_EPS = float(os.environ.get("VLLM_OMNI_TPU_ATTN_LSE_EPS", "1e-20"))
 
 ATTN_UNIFORM_FIXED_M_ENV = "VLLM_OMNI_TPU_ATTN_UNIFORM_FIXED_M"
-ATTN_DISABLE_BOUNDS_CHECKS_ENV = "VLLM_OMNI_TPU_ATTN_DISABLE_BOUNDS_CHECKS"
-ATTN_SKIP_DEVICE_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_SKIP_DEVICE_BARRIER"
 ATTN_FAST_COMPILER_PARAMS_ENV = "VLLM_OMNI_TPU_ATTN_FAST_COMPILER_PARAMS"
-ATTN_PRESCALE_ENV = "VLLM_OMNI_TPU_ATTN_PRESCALE"
-ATTN_COST_ESTIMATE_ENV = "VLLM_OMNI_TPU_ATTN_COST_ESTIMATE"
 
 
 def _env_flag(name: str) -> bool:
@@ -139,23 +129,6 @@ class BlockSizes:
         self.block_kv_compute = (
             block_kv_compute if block_kv_compute is not None else block_kv
         )
-
-
-def _attention_cost_estimate(
-    num_heads: int,
-    q_len: int,
-    kv_len: int,
-    head_dim_qk: int,
-    head_dim_v: int,
-    bytes_accessed: int,
-) -> pl.CostEstimate:
-    scores = num_heads * q_len * kv_len
-    flops = 2 * scores * (head_dim_qk + head_dim_v)
-    return pl.CostEstimate(
-        flops=int(flops),
-        transcendentals=int(scores),
-        bytes_accessed=int(bytes_accessed),
-    )
 
 
 def _flash_attention_kernel(
@@ -355,8 +328,7 @@ def _resolve_compiler_flags(
     uniform_fixed_m: bool | None,
     disable_bounds_checks: bool | None,
     skip_device_barrier: bool | None,
-    cost_estimate: bool | None,
-) -> tuple[bool, bool, bool, bool]:
+) -> tuple[bool, bool, bool]:
     fast_compiler = _env_flag(ATTN_FAST_COMPILER_PARAMS_ENV)
     use_uniform = (
         _env_flag(ATTN_UNIFORM_FIXED_M_ENV)
@@ -364,21 +336,12 @@ def _resolve_compiler_flags(
         else bool(uniform_fixed_m)
     )
     use_disable_bc = (
-        (fast_compiler or _env_flag(ATTN_DISABLE_BOUNDS_CHECKS_ENV))
-        if disable_bounds_checks is None
-        else bool(disable_bounds_checks)
+        fast_compiler if disable_bounds_checks is None else bool(disable_bounds_checks)
     )
     use_skip_barrier = (
-        (fast_compiler or _env_flag(ATTN_SKIP_DEVICE_BARRIER_ENV))
-        if skip_device_barrier is None
-        else bool(skip_device_barrier)
+        fast_compiler if skip_device_barrier is None else bool(skip_device_barrier)
     )
-    use_cost_est = (
-        _env_flag(ATTN_COST_ESTIMATE_ENV)
-        if cost_estimate is None
-        else bool(cost_estimate)
-    )
-    return use_uniform, use_disable_bc, use_skip_barrier, use_cost_est
+    return use_uniform, use_disable_bc, use_skip_barrier
 
 
 def _splash_attention_forward(
@@ -398,20 +361,13 @@ def _splash_attention_forward(
     skip_uniform_cond: bool = False,
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
-    cost_estimate: bool | None = None,
     interpret: bool = False,
 ) -> Any:
     """Invokes the Pallas splash attention kernel on one device item."""
-    (
-        eff_uniform,
-        eff_disable_bc,
-        eff_skip_barrier,
-        eff_cost_est,
-    ) = _resolve_compiler_flags(
+    eff_uniform, eff_disable_bc, eff_skip_barrier = _resolve_compiler_flags(
         uniform_fixed_m=uniform_fixed_m,
         disable_bounds_checks=disable_bounds_checks,
         skip_device_barrier=skip_device_barrier,
-        cost_estimate=cost_estimate,
     )
 
     bq, bkv = block_sizes.block_q, block_sizes.block_kv
@@ -520,21 +476,6 @@ def _splash_attention_forward(
     }
     if interpret:
         pallas_kwargs["interpret"] = True
-    if eff_cost_est:
-        itemsize = q.dtype.itemsize
-        head_dims = head_dim_qk + head_dim_v
-        bytes_acc = itemsize * (
-            num_q_heads * actual_q_seq_len * head_dims
-            + grid_height * num_kv_heads * actual_kv_seq_len * head_dims
-        )
-        pallas_kwargs["cost_estimate"] = _attention_cost_estimate(
-            num_q_heads,
-            actual_q_seq_len,
-            actual_kv_seq_len,
-            head_dim_qk,
-            head_dim_v,
-            bytes_acc,
-        )
 
     def _invoke(fixed: bool, uniform: bool, operand):
         mk_op, q_op, k_op, v_op = operand
@@ -605,7 +546,6 @@ def _flash_attention_impl(
     qk_prescaled: bool | None,
     zero_q_pad: bool | None,
     block_q_override: int | None,
-    cost_estimate: bool | None,
     interpret: bool,
 ) -> jax.Array:
     """Shared device-local splash attention driver for BSHD and BHSD layouts."""
@@ -637,9 +577,7 @@ def _flash_attention_impl(
     )
     use_fixed_m = use_fixed_m and kv_orig_len > bsizes.block_kv
 
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     if use_prescale:
         score_scale = 1.0
     else:
@@ -694,7 +632,6 @@ def _flash_attention_impl(
             uniform_fixed_m=uniform_fixed_m,
             disable_bounds_checks=disable_bounds_checks,
             skip_device_barrier=skip_device_barrier,
-            cost_estimate=cost_estimate,
             interpret=interpret,
         )
 
@@ -718,7 +655,6 @@ def flash_attention_bshd(
     qk_prescaled: bool | None = None,
     zero_q_pad: bool | None = None,
     block_q_override: int | None = None,
-    cost_estimate: bool | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Device-local custom splash attention on ``(B, S, H, D)`` inputs."""
@@ -737,7 +673,6 @@ def flash_attention_bshd(
         qk_prescaled=qk_prescaled,
         zero_q_pad=zero_q_pad,
         block_q_override=block_q_override,
-        cost_estimate=cost_estimate,
         interpret=interpret,
     )
 
@@ -757,7 +692,6 @@ def flash_attention_bhsd(
     qk_prescaled: bool | None = None,
     zero_q_pad: bool | None = None,
     block_q_override: int | None = None,
-    cost_estimate: bool | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Device-local custom splash attention on ``(B, H, S, D)`` inputs."""
@@ -776,7 +710,6 @@ def flash_attention_bhsd(
         qk_prescaled=qk_prescaled,
         zero_q_pad=zero_q_pad,
         block_q_override=block_q_override,
-        cost_estimate=cost_estimate,
         interpret=interpret,
     )
 
@@ -861,9 +794,7 @@ def residual_flash_attention_bhsd(
     bsizes = _local_blocks(q_orig_len, kv_orig_len, **block_cfg)
     eff_fixed = use_fixed_m and kv_orig_len > bsizes.block_kv
 
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     if use_prescale:
         score_scale = 1.0
     else:
@@ -1027,11 +958,10 @@ def _splash_attention_uly_split_forward(
     s_main = full_tiles * bkv
     tot_tail = sum(tail_lens)
 
-    _, eff_disable_bc, eff_skip_barrier, _ = _resolve_compiler_flags(
+    _, eff_disable_bc, eff_skip_barrier = _resolve_compiler_flags(
         uniform_fixed_m=False,
         disable_bounds_checks=disable_bounds_checks,
         skip_device_barrier=skip_device_barrier,
-        cost_estimate=False,
     )
 
     has_tail = tot_tail > 0
@@ -1312,9 +1242,7 @@ def residual_flash_attention_uly_split_bhsd(
         )
     bsizes, full_tiles, tail_lens = plan
 
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     if use_prescale:
         score_scale = 1.0
     else:

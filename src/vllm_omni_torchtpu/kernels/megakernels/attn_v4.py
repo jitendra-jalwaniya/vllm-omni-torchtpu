@@ -64,7 +64,6 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     ring_fixed_m_operands_uly_split,
 )
 
-ATTN_PRESCALE_ENV = "VLLM_OMNI_TPU_ATTN_PRESCALE"
 NUM_LANES = 128
 
 ATTN_V4_ENV = "VLLM_OMNI_TPU_ATTN_V4"
@@ -424,11 +423,10 @@ def persistent_ring_flash_attention_uly_split_v4(
     tiles_per_kvh = uly_size * tiles_per_q_head_pair
     total_q_tiles = num_kv_heads * tiles_per_kvh
 
-    _, eff_disable_bc, eff_skip_barrier, _ = _resolve_compiler_flags(
+    _, eff_disable_bc, eff_skip_barrier = _resolve_compiler_flags(
         uniform_fixed_m=True,
         disable_bounds_checks=disable_bounds_checks,
         skip_device_barrier=skip_device_barrier,
-        cost_estimate=False,
     )
 
     def _decode_step(step: Any) -> tuple[Any, Any]:
@@ -1048,9 +1046,7 @@ def ring_flash_attention_uly_split_v4(
     del fuse_final_norm  # v4 always fuses final normalization in VMEM.
     ring_size = lax.axis_size(ring_axis)
     _, _, s_local, head_dim = q.shape
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     if use_prescale:
         score_scale = 1.0
     else:

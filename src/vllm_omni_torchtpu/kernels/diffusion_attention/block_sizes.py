@@ -17,14 +17,12 @@ Given a sequence length and the TPU hardware spec, this derives the
 ``(block_q, block_kv, block_kv_compute)`` for the custom splash kernel
 (``kernel.flash_attention_bshd``) with no on-device sweep.
 
-By default, behaviour matches ``vllm_torchtpu``'s calibrated autotuner. Two
-opt-in environment switches allow testing ``block_q`` restructurings:
+By default, behaviour matches ``vllm_torchtpu``'s calibrated autotuner. An
+opt-in environment switch allows zero-pad ``block_q`` selection:
 
 - ``VLLM_OMNI_TPU_ATTN_ZERO_Q_PAD=1``: in ``fixedm`` mode, searches
   ``spec.num_lanes``-aligned (128) ``block_q`` up to physical VMEM (less
   reserve), selecting ``block_q=4736`` on 75,600 / 75,776 / 37,888 tokens.
-- ``VLLM_OMNI_TPU_ATTN_BLOCK_Q=<int>``: overrides ``block_q`` in ``fixedm``
-  mode after validating ``num_lanes`` alignment and physical VMEM fit.
 """
 
 import dataclasses
@@ -44,21 +42,11 @@ _FIXED_M_VMEM_FRACTION: dict[int, float] = {6: 0.3, 7: 0.6}
 _FIXED_M_ZERO_PAD_VMEM_FRACTION: dict[int, float] = {6: 0.4, 7: 0.75}
 _KNOWN_GENERATIONS = frozenset({6, 7})
 
-ATTN_BLOCK_Q_ENV = "VLLM_OMNI_TPU_ATTN_BLOCK_Q"
 ATTN_ZERO_Q_PAD_ENV = "VLLM_OMNI_TPU_ATTN_ZERO_Q_PAD"
 
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def _parse_block_q_override(raw: str | None) -> int | None:
-    if raw is None or not raw.strip():
-        return None
-    val = int(raw.strip())
-    if val <= 0:
-        raise ValueError(f"{ATTN_BLOCK_Q_ENV} must be positive, got {val}")
-    return val
 
 
 @dataclasses.dataclass(frozen=True)
@@ -251,11 +239,7 @@ def autotune_block_sizes(
     use_zero_q_pad = (
         _env_flag(ATTN_ZERO_Q_PAD_ENV) if zero_q_pad is None else bool(zero_q_pad)
     )
-    bq_override = (
-        _parse_block_q_override(os.environ.get(ATTN_BLOCK_Q_ENV))
-        if block_q_override is None
-        else block_q_override
-    )
+    bq_override = block_q_override
 
     block_kv = min(spec.safe_kv_block, kv_seq)
     block_kv_compute = block_kv
@@ -263,7 +247,7 @@ def autotune_block_sizes(
     if kernel_mode in _FIXED_M_KERNEL_MODES and bq_override is not None:
         if bq_override % spec.num_lanes != 0 and bq_override < seq_len:
             raise ValueError(
-                f"{ATTN_BLOCK_Q_ENV}={bq_override} must be divisible by "
+                f"block_q_override={bq_override} must be divisible by "
                 f"num_lanes={spec.num_lanes}"
             )
         clamped_bq = min(bq_override, seq_len)
@@ -278,8 +262,8 @@ def autotune_block_sizes(
                 "block_kv_compute": block_kv_compute,
             }
         _logger.warning(
-            "%s=%d exceeds VMEM (%d MiB limit); falling back to autotuner.",
-            ATTN_BLOCK_Q_ENV,
+            "block_q_override=%d exceeds VMEM (%d MiB limit); "
+            "falling back to autotuner.",
             bq_override,
             hard_limit // 2**20,
         )
