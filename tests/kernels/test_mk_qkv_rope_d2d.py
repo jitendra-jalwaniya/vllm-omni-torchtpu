@@ -154,22 +154,24 @@ def test_qkv_rope_d2d_cpu_interpret_parity(
     def _to_bf16(t: torch.Tensor) -> jax.Array:
         return jnp.asarray(t.float().numpy(), dtype=jnp.bfloat16)
 
-    qg, kg, vg, stg = qkv_rope_d2d_jax(
-        _to_bf16(x_t),
-        _to_bf16(sc_t),
-        _to_bf16(sh_t),
-        _to_bf16(w_t),
-        _to_bf16(b_t),
-        _to_bf16(wq_t),
-        _to_bf16(wk_t),
-        _to_bf16(cos_t),
-        _to_bf16(sin_t),
-        jnp.array([valid_len], jnp.int32),
-        uly_size=1,
-        block_rows=block_rows,
-        m_sub=256,
-        interpret=True,
-    )
+    # Pin interpret execution to CPU so TPU rounding does not alter CPU parity.
+    with jax.default_device(jax.devices("cpu")[0]):
+        qg, kg, vg, stg = qkv_rope_d2d_jax(
+            _to_bf16(x_t),
+            _to_bf16(sc_t),
+            _to_bf16(sh_t),
+            _to_bf16(w_t),
+            _to_bf16(b_t),
+            _to_bf16(wq_t),
+            _to_bf16(wk_t),
+            _to_bf16(cos_t),
+            _to_bf16(sin_t),
+            jnp.array([valid_len], jnp.int32),
+            uly_size=1,
+            block_rows=block_rows,
+            m_sub=256,
+            interpret=True,
+        )
 
     for name, got, ref, mae_lim, rel_lim, cos_min in [
         ("q", qg, qr, 5e-4, 5e-3, 0.99999),
