@@ -58,7 +58,6 @@ WAN_MK_CROSS_ATTN_PACK_KN_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN"
 _VALID_LN2_MODES = frozenset({"jax", "pallas"})
 _PATCHED = "_tpu_wan_mk_cross_attn_patched"
 _INSTALLED = "_tpu_wan_mk_cross_attn_installed"
-_FOREIGN_NORM2_FLAGS = ("_tpu_wan_fused_norm_adaln_wrapped",)
 _KN_PACKED_2D_ATTR = "_tpu_weight_kn_2d"
 
 
@@ -654,7 +653,7 @@ def _install_subblock(block: Any) -> None:
         setattr(block, _INSTALLED, True)
         return
 
-    orig_norm2 = getattr(norm2, "_tpu_orig_fused_ln_forward", norm2.forward)
+    orig_norm2 = norm2.forward
     orig_attn2 = attn2.forward
     pending: dict[str, Any] = {}
 
@@ -694,8 +693,6 @@ def _install_subblock(block: Any) -> None:
         normed = orig_norm2(raw_x).type_as(raw_x)
         return orig_attn2(normed, encoder_hidden_states, attn_metadata)
 
-    for flag in _FOREIGN_NORM2_FLAGS:
-        setattr(_norm2_forward, flag, True)
     norm2._tpu_orig_mk_cross_attn_forward = orig_norm2
     attn2._tpu_orig_mk_cross_attn_forward = orig_attn2
     norm2.forward = _norm2_forward
