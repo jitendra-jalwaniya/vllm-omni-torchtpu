@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for Track B (wan_kn_tile_pack, ffn_nouter_v2, wan_ffn_megakernel)."""
+"""CPU unit tests for wan_kn_tile_pack, ffn_nouter_v2, and wan_ffn_megakernel."""
 
 from __future__ import annotations
 
@@ -262,7 +262,7 @@ def test_wan_ffn_dn_v2_bf16_and_f32_gate_bit_exact(chunk_packed: bool, batch: in
     acc_f32 = _tiled_dot_f32(g, w_kn, cfg.bk_dn)
     lin_bf16 = acc_f32.astype(jnp.bfloat16) + b_dn[None, None, :]
 
-    # Case 1: BF16 gate (exact TorchTPU module_1517 graph: bf16 mul -> bf16 add).
+    # Case 1: BF16 gate (matches native TorchTPU graph: bf16 mul -> bf16 add).
     gate_bf16 = _bf16_jax(rng, (batch, 1, dim), scale=0.7)
     ref_bf16 = x_res + lin_bf16 * gate_bf16
     ref_wrong_f32 = (

@@ -11,21 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Opt-in wiring for Track B1 (FFN megakernel) and Track B2 ((K, N) pre-pack).
+"""Opt-in wiring for the Wan2.2 FFN megakernel (``VLLM_OMNI_TPU_WAN_MK_FFN=1``).
 
-Both patches are **off by default** and 100% math-exact (BF16 inputs/weights,
-FP32 accumulation, exact FP32 tanh-GELU):
+Off by default and math-exact (BF16 inputs/weights, FP32 accumulation, exact
+FP32 tanh-GELU). Routes ``WanTransformerBlock``'s
+``norm3 -> ffn -> * gate + hidden`` through one ``pallas.jax_op`` via deferring
+``norm3``/``ffn`` stand-ins (composes with ``wan_block_boundary`` and existing
+norm patches). Modes via ``VLLM_OMNI_TPU_WAN_MK_FFN_MODE``:
 
-1. **Track B1** (``VLLM_OMNI_TPU_WAN_MK_FFN=1``): routes ``WanTransformerBlock``'s
-   ``norm3 -> ffn -> * gate + hidden`` through one ``pallas.jax_op`` via
-   deferring ``norm3``/``ffn`` stand-ins (composes cleanly with
-   ``wan_block_boundary`` and existing norm patches). Modes via
-   ``VLLM_OMNI_TPU_WAN_MK_FFN_MODE``:
-     - ``nouter_hybrid`` (default): single-pass Pallas ``wan_layer_norm_adaln``
-       + XLA ``(K, N)`` ``W_up`` + exact FP32 ``lax.tanh`` GELU + flat 2D-grid
-       N-outer Pallas ``wan_ffn_dn_v2`` (1x weight read, 97.3% MXU, 0% spill).
-   Set ``VLLM_OMNI_TPU_WAN_MK_FFN_REPLACE_WEIGHTS=1`` (default) to release the
-   original ``(N, K)`` HBM weight after one-time packing (zero static HBM bloat).
+- ``nouter_hybrid`` (default): single-pass Pallas ``wan_layer_norm_adaln`` +
+  XLA ``(K, N)`` ``W_up`` + exact FP32 ``lax.tanh`` GELU + flat 2D-grid
+  N-outer Pallas ``wan_ffn_dn_v2``.
+- ``mouter_up``: M-outer Pallas fused ``LN3 + AdaLN3 -> W_up -> exact GELU``
+  (single ``x`` HBM read, no normalized activation round-trip) + N-outer Pallas
+  ``wan_ffn_dn_v2``.
+
+Set ``VLLM_OMNI_TPU_WAN_MK_FFN_REPLACE_WEIGHTS=1`` (default) to release the
+original ``(N, K)`` HBM weight after one-time packing (zero static HBM bloat).
 """
 
 from __future__ import annotations
@@ -199,7 +201,7 @@ def _install_ffn(
 
 
 def patch_wan_ffn_megakernel() -> None:
-    """Applies opt-in Track B1 (FFN megakernel) patch."""
+    """Applies the opt-in Wan2.2 FFN megakernel patch."""
     if not env_bool(WAN_MK_FFN_ENV, False)():
         return
 

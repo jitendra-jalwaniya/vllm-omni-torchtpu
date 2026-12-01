@@ -11,17 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Flat 2D-grid N-outer 1x-weight-read Wan FFN megakernel pair for TPU v7x.
+"""Flat 2D-grid Pallas Wan FFN megakernels for TPU v7x.
 
-Improves on ``ffn_nouter.py`` by replacing the Python-unrolled N-chunk loop and
-nested ``emit_pipeline`` with a single flat ``pallas_call(grid=(n_chunks, n_m))``:
-  - Mosaic's pipeline keeps the weight chunk resident across all ``n_m`` steps
-    of each ``ci`` and automatically prefetches ``ci + 1`` when double-buffered,
-    removing pipeline cold-fill/drain restarts and manual DMA ``shalt`` waits.
-  - Compiles one kernel body instead of ``n_chunks`` unrolled copies (~6x faster
-    compile and ~6–14x fewer VLIW bundles for the LP LLO scheduler).
-  - Supports exact FP32 tanh-GELU via ``lax.tanh``, ``lax.logistic(2u)``, or
-    ``1 / (1 + exp2(-2 * log2(e) * u))`` (algebraically identical).
+Uses a single flat ``pallas_call`` per phase so Mosaic keeps weight chunks
+resident across row tiles (with automatic double-buffered prefetch when
+enabled) and compiles one kernel body instead of unrolled chunks. Supports
+exact FP32 tanh-GELU via ``lax.tanh`` or ``lax.logistic(2u)`` (algebraically
+identical).
 """
 
 from __future__ import annotations
