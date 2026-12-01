@@ -44,7 +44,6 @@ from jax import lax
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.block_sizes import detect_spec
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
-    ATTN_PRESCALE_ENV,
     FIXED_M_SAFE_BOUND,
     LOG2_E,
     LSE_EPS,
@@ -62,15 +61,10 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
 
 RING_FIXED_M_ENV = "VLLM_OMNI_TPU_RING_FIXED_M"
 RING_FIXED_M_1PASS_ENV = "VLLM_OMNI_TPU_RING_FIXED_M_1PASS"
-RING_ULYSSES_FUSE_FINAL_NORM_ENV = "VLLM_OMNI_TPU_RING_ULYSSES_FUSE_FINAL_NORM"
 
 
 def ring_fixed_m_enabled() -> bool:
     return _env_flag(RING_FIXED_M_ENV)
-
-
-def ring_ulysses_fuse_final_norm_enabled() -> bool:
-    return _env_flag(RING_ULYSSES_FUSE_FINAL_NORM_ENV)
 
 
 def _seq_slices(x: jax.Array, split_u: int) -> tuple[jax.Array, ...]:
@@ -359,9 +353,7 @@ def ring_fixed_m_operands_from_stats(
     else:
         gathered = stats[:, None, :, :]
 
-    from vllm_omni_torchtpu.patches.wan_hlo_glue import (
-        wan_ring_packed_stats_ar_enabled,
-    )
+    from vllm_omni_torchtpu.patches.wan_hlo_glue import wan_hlo_glue_enabled
 
     k_sum_ring = gathered[:, :, :, :head_dim].sum(axis=1)
     k_mean_local = k_sum_ring / float(kv_seq_len)
@@ -372,7 +364,7 @@ def ring_fixed_m_operands_from_stats(
     k_sq_max_local = gathered[:, :, :, head_dim + 1].max(axis=(0, 1))
     v_abs_max_local = gathered[:, :, :, head_dim + 2].max(axis=(0, 1))
 
-    if wan_ring_packed_stats_ar_enabled() and lax.axis_size(ring_axis) == 2:
+    if wan_hlo_glue_enabled() and lax.axis_size(ring_axis) == 2:
         k_flat = k_mean_local.reshape(-1)
         n_k = k_flat.shape[0]
         n_u = qn_max.shape[0]
@@ -462,9 +454,7 @@ def ring_flash_attention_bhsd(
     eff_fixed_m = (
         _env_flag(RING_FIXED_M_ENV) if use_fixed_m is None else bool(use_fixed_m)
     )
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     kv_orig_len = kv_seq_len if kv_seq_len is not None else k.shape[2]
     if (
         eff_fixed_m
@@ -816,6 +806,7 @@ def ring_flash_attention_uly_split_bhsd(
     the caller can run ``lax.all_to_all(..., split_axis=0, concat_axis=0)`` with
     zero SparseCore layout transposes and zero output slicing/stacking.
     """
+    del fuse_final_norm
     ring_size = lax.axis_size(ring_axis)
     head_dim = q.shape[-1]
     if (
@@ -855,13 +846,10 @@ def ring_flash_attention_uly_split_bhsd(
                 precomputed_stats_already_uly_exchanged=(
                     precomputed_stats_already_uly_exchanged
                 ),
-                fuse_final_norm=fuse_final_norm,
                 interpret=interpret,
             )
 
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     if use_prescale:
         score_scale = 1.0
     else:
@@ -875,7 +863,7 @@ def ring_flash_attention_uly_split_bhsd(
                 f"got {q.shape[1]} vs {k.shape[1]}"
             )
         kv_orig_len = uly_size * q.shape[2] if kv_seq_len is None else kv_seq_len
-        mk_arr, all_fixed_global = ring_fixed_m_operands_from_stats(
+        mk_arr, _ = ring_fixed_m_operands_from_stats(
             precomputed_stats,
             head_dim=head_dim,
             score_scale=score_scale,
@@ -889,7 +877,7 @@ def ring_flash_attention_uly_split_bhsd(
             ),
         )
     else:
-        mk_arr, all_fixed_global = ring_fixed_m_operands_uly_split(
+        mk_arr, _ = ring_fixed_m_operands_uly_split(
             q,
             k,
             v,
@@ -902,146 +890,39 @@ def ring_flash_attention_uly_split_bhsd(
             kv_seq_len=kv_seq_len,
         )
 
-    eff_fuse_norm = (
-        ring_ulysses_fuse_final_norm_enabled()
-        and residual_fn is residual_flash_attention_uly_split_bhsd
-        if fuse_final_norm is None
-        else bool(fuse_final_norm)
-    )
-
-    def _call_residual(
-        q_in: jax.Array,
-        k_in: jax.Array,
-        v_in: jax.Array,
-        *,
-        uniform: bool,
-        mk_in: jax.Array,
-        o_init: jax.Array | None = None,
-        l_init: jax.Array | None = None,
-        emit_norm_dtype: Any | None = None,
-        raw_l: bool = False,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        extra: dict[str, Any] = {}
-        if o_init is not None or l_init is not None:
-            extra["o_init"] = o_init
-            extra["l_init"] = l_init
-        if emit_norm_dtype is not None:
-            extra["emit_norm_dtype"] = emit_norm_dtype
-        if raw_l:
-            extra["raw_l"] = True
-        return residual_fn(
-            q_in,
-            k_in,
-            v_in,
+    perm = [(i, (i + 1) % ring_size) for i in range(ring_size)]
+    k_cur, v_cur = k, v
+    o_acc: jax.Array | None = None
+    lse_acc: jax.Array | None = None
+    for hop in range(ring_size):
+        is_last = hop == ring_size - 1
+        if not is_last:
+            k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
+            v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
+        o_curr, m_curr, l_curr = residual_fn(
+            q,
+            k_cur,
+            v_cur,
             uly_size=uly_size,
-            mk=mk_in,
+            mk=mk_arr,
             scale=scale,
             kv_seq_len=kv_seq_len,
-            uniform_fixed_m=uniform,
             qk_prescaled=use_prescale,
             disable_bounds_checks=disable_bounds_checks,
             skip_device_barrier=skip_device_barrier,
             zero_q_pad=zero_q_pad,
             block_q_override=block_q_override,
             interpret=interpret,
-            **extra,
         )
-
-    if ring_size == 1:
-
-        def _single_uniform(_: None) -> jax.Array:
-            mk_u = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
-            if eff_fuse_norm:
-                out, _, _ = _call_residual(
-                    q, k, v, uniform=True, mk_in=mk_u, emit_norm_dtype=q.dtype
-                )
-                return out
-            o_un, _, l_un = _call_residual(q, k, v, uniform=True, mk_in=mk_u)
-            l_safe = jnp.maximum(l_un, LSE_EPS)
-            return jnp.where(l_un > 0.0, o_un / l_safe, 0.0).astype(q.dtype)
-
-        def _single_hybrid(_: None) -> jax.Array:
-            o_un, m_un, l_un = _call_residual(q, k, v, uniform=False, mk_in=mk_arr)
-            o_norm, _ = partial_to_lse(o_un, m_un, l_un)
-            return o_norm.astype(q.dtype)
-
-        return lax.cond(all_fixed_global, _single_uniform, _single_hybrid, None)
-
-    perm = [(i, (i + 1) % ring_size) for i in range(ring_size)]
-
-    def _accumulate_scan(_: None) -> jax.Array:
-        mk_uniform = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
-        k_cur, v_cur = k, v
-        if eff_fuse_norm:
-            o_acc: jax.Array | None = None
-            l_acc: jax.Array | None = None
-            for hop in range(ring_size):
-                is_last = hop == ring_size - 1
-                if not is_last:
-                    k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
-                    v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
-                o_curr, _, l_curr = _call_residual(
-                    q,
-                    k_cur,
-                    v_cur,
-                    uniform=True,
-                    mk_in=mk_uniform,
-                    o_init=o_acc,
-                    l_init=l_acc,
-                    emit_norm_dtype=q.dtype if is_last else None,
-                    raw_l=not is_last,
-                )
-                o_acc, l_acc = o_curr, l_curr
-                if not is_last:
-                    k_cur, v_cur = k_next, v_next
-            assert o_acc is not None
-            return o_acc
-
-        o_sum: jax.Array | None = None
-        l_sum: jax.Array | None = None
-        for hop in range(ring_size):
-            is_last = hop == ring_size - 1
-            if not is_last:
-                k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
-                v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
-            o_curr, _, l_curr = _call_residual(
-                q, k_cur, v_cur, uniform=True, mk_in=mk_uniform
-            )
-            if o_sum is None or l_sum is None:
-                o_sum = o_curr
-                l_sum = l_curr
-            else:
-                o_sum = o_sum + o_curr
-                l_sum = l_sum + l_curr
-            if not is_last:
-                k_cur, v_cur = k_next, v_next
-        assert o_sum is not None and l_sum is not None
-        l_safe = jnp.maximum(l_sum, LSE_EPS)
-        return jnp.where(l_sum > 0.0, o_sum / l_safe, 0.0).astype(q.dtype)
-
-    def _lse_scan(_: None) -> jax.Array:
-        k_cur, v_cur = k, v
-        o_acc: jax.Array | None = None
-        lse_acc: jax.Array | None = None
-        for hop in range(ring_size):
-            is_last = hop == ring_size - 1
-            if not is_last:
-                k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
-                v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
-            o_curr, m_curr, l_curr = _call_residual(
-                q, k_cur, v_cur, uniform=False, mk_in=mk_arr
-            )
-            o_part, lse_part = partial_to_lse(o_curr, m_curr, l_curr)
-            if o_acc is None or lse_acc is None:
-                o_acc, lse_acc = o_part, lse_part
-            else:
-                o_acc, lse_acc = merge_partials(o_acc, lse_acc, o_part, lse_part)
-            if not is_last:
-                k_cur, v_cur = k_next, v_next
-        assert o_acc is not None
-        return o_acc.astype(q.dtype)
-
-    return lax.cond(all_fixed_global, _accumulate_scan, _lse_scan, None)
+        o_part, lse_part = partial_to_lse(o_curr, m_curr, l_curr)
+        if o_acc is None or lse_acc is None:
+            o_acc, lse_acc = o_part, lse_part
+        else:
+            o_acc, lse_acc = merge_partials(o_acc, lse_acc, o_part, lse_part)
+        if not is_last:
+            k_cur, v_cur = k_next, v_next
+    assert o_acc is not None
+    return o_acc.astype(q.dtype)
 
 
 def ring_flash_attention_bshd(

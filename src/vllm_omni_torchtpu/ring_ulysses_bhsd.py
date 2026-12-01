@@ -60,12 +60,10 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     residual_flash_attention_uly_split_bhsd,
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
-    RING_ULYSSES_FUSE_FINAL_NORM_ENV,
     RING_V_MAX_BOUND,
     ring_fixed_m_enabled,
     ring_flash_attention_bhsd,
     ring_flash_attention_uly_split_bhsd,
-    ring_ulysses_fuse_final_norm_enabled,
 )
 
 logger = init_logger(__name__)
@@ -122,7 +120,6 @@ def _ring_ulysses_attention_body(
     precomputed_stats: jax.Array | None = None,
     qkv_already_uly_exchanged: bool = False,
     native_uly_split: bool | None = None,
-    fuse_final_norm: bool | None = None,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
         residual_flash_attention_bhsd
     ),
@@ -235,7 +232,6 @@ def _ring_ulysses_attention_body(
                 precomputed_stats[None] if precomputed_stats is not None else None
             ),
             precomputed_stats_already_uly_exchanged=qkv_already_uly_exchanged,
-            fuse_final_norm=fuse_final_norm,
             residual_fn=uly_split_residual_fn,
         )[0]
         out_u = lax.all_to_all(
@@ -318,23 +314,14 @@ def _ring_ulysses_attention_op(
     has_precomputed_stats: bool = False,
     qkv_already_uly_exchanged: bool = False,
     native_uly_split: bool = False,
-    fuse_final_norm: bool = False,
 ) -> Any:
     """Builds the fused 2D (outer, ring, uly) Ulysses + Ring torch custom op."""
     if native_uly_split:
-        if fuse_final_norm:
-            logger.info(
-                "Enabled %s + %s for wan_ring_ulysses_bhsd (uly=%d).",
-                RING_ULYSSES_NATIVE_SPLIT_ENV,
-                RING_ULYSSES_FUSE_FINAL_NORM_ENV,
-                uly_size,
-            )
-        else:
-            logger.info(
-                "Enabled %s for wan_ring_ulysses_bhsd (uly=%d).",
-                RING_ULYSSES_NATIVE_SPLIT_ENV,
-                uly_size,
-            )
+        logger.info(
+            "Enabled %s for wan_ring_ulysses_bhsd (uly=%d).",
+            RING_ULYSSES_NATIVE_SPLIT_ENV,
+            uly_size,
+        )
     elif output_slice_a2a:
         logger.info(
             "Enabled %s for wan_ring_ulysses_bhsd (uly=%d).",
@@ -351,7 +338,6 @@ def _ring_ulysses_attention_op(
 
     v_tag = "_vhm" if v_head_major else ""
     sa_tag = "_us" if native_uly_split else ("_sa" if output_slice_a2a else "")
-    fn_tag = "_fn" if (native_uly_split and fuse_final_norm) else ""
     st_tag = "_st" if has_precomputed_stats else ""
     qx_tag = "_qx" if qkv_already_uly_exchanged else ""
     attn_tag = "_v4" if os.environ.get("VLLM_OMNI_TPU_ATTN_V4", "0") == "1" else ""
@@ -359,7 +345,7 @@ def _ring_ulysses_attention_op(
         f"pallas::wan_ring_ulysses_bhsd_{outer_size}_{ring_size}_{uly_size}"
         f"_{heads}_{head_dim}_{'hm' if qk_head_major else 'sm'}"
         f"_{'ps' if qk_prescaled else 'ns'}_{kv_seq_len or 0}"
-        f"{v_tag}{sa_tag}{fn_tag}{st_tag}{qx_tag}{attn_tag}"
+        f"{v_tag}{sa_tag}{st_tag}{qx_tag}{attn_tag}"
     )
 
     if has_precomputed_stats:
@@ -388,7 +374,6 @@ def _ring_ulysses_attention_op(
                 precomputed_stats=stats[0, 0, 0],
                 qkv_already_uly_exchanged=qkv_already_uly_exchanged,
                 native_uly_split=native_uly_split,
-                fuse_final_norm=fuse_final_norm,
             )
             return out[None, None, None]
 
@@ -447,7 +432,6 @@ def _ring_ulysses_attention_op(
             output_slice_a2a=output_slice_a2a,
             qkv_already_uly_exchanged=qkv_already_uly_exchanged,
             native_uly_split=native_uly_split,
-            fuse_final_norm=fuse_final_norm,
         )
         return out[None, None, None]
 
@@ -690,7 +674,6 @@ def ring_ulysses_flash_attention(
         and uly_size > 1
         and can_use_uly_split_residual(s_local, kv_seq_len, uly_size, head_dim)
     )
-    fuse_final_norm = native_uly_split and ring_ulysses_fuse_final_norm_enabled()
     output_slice_a2a = (
         ring_output_slice_a2a_enabled() and uly_size > 1 and s_local % 128 == 0
     )
@@ -708,7 +691,6 @@ def ring_ulysses_flash_attention(
         has_precomputed_stats=precomputed_stats is not None,
         qkv_already_uly_exchanged=qkv_already_uly_exchanged and native_uly_split,
         native_uly_split=native_uly_split,
-        fuse_final_norm=fuse_final_norm,
     )
     qk_shape = (
         (1, 1, 1, heads, s_local, head_dim)

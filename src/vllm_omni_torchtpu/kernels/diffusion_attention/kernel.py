@@ -21,16 +21,10 @@ Opt-in environment switches (all off by default):
 - ``VLLM_OMNI_TPU_ATTN_UNIFORM_FIXED_M=1``: compile a branch-free fixed-m
   kernel (including the ragged last KV block) dispatched via ``jax.lax.cond``
   with a clean single-body online fallback.
-- ``VLLM_OMNI_TPU_ATTN_DISABLE_BOUNDS_CHECKS=1``: set
-  ``disable_bounds_checks=True`` on ``pltpu.CompilerParams`` when sequence
-  lengths are ``NUM_SUBLANES``-aligned.
-- ``VLLM_OMNI_TPU_ATTN_SKIP_DEVICE_BARRIER=1``: set
-  ``skip_device_barrier=True`` on ``pltpu.CompilerParams``.
-- ``VLLM_OMNI_TPU_ATTN_FAST_COMPILER_PARAMS=1``: enables both compiler flags.
-- ``VLLM_OMNI_TPU_ATTN_PRESCALE=1``: treat ``(query, key)`` as already scaled by
-  ``scale * LOG2_E`` so ``fixed_m_operands`` and the hot loop drop score scaling.
-- ``VLLM_OMNI_TPU_ATTN_COST_ESTIMATE=1``: attach ``pl.CostEstimate`` to the
-  Pallas call for XLA scheduler accounting.
+- ``VLLM_OMNI_TPU_ATTN_FAST_COMPILER_PARAMS=1``: sets
+  ``disable_bounds_checks=True`` (when sequence lengths are
+  ``NUM_SUBLANES``-aligned) and ``skip_device_barrier=True`` on
+  ``pltpu.CompilerParams``.
 """
 
 import functools
@@ -69,11 +63,7 @@ RING_LSE_INIT = -1e30
 LSE_EPS = float(os.environ.get("VLLM_OMNI_TPU_ATTN_LSE_EPS", "1e-20"))
 
 ATTN_UNIFORM_FIXED_M_ENV = "VLLM_OMNI_TPU_ATTN_UNIFORM_FIXED_M"
-ATTN_DISABLE_BOUNDS_CHECKS_ENV = "VLLM_OMNI_TPU_ATTN_DISABLE_BOUNDS_CHECKS"
-ATTN_SKIP_DEVICE_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_SKIP_DEVICE_BARRIER"
 ATTN_FAST_COMPILER_PARAMS_ENV = "VLLM_OMNI_TPU_ATTN_FAST_COMPILER_PARAMS"
-ATTN_PRESCALE_ENV = "VLLM_OMNI_TPU_ATTN_PRESCALE"
-ATTN_COST_ESTIMATE_ENV = "VLLM_OMNI_TPU_ATTN_COST_ESTIMATE"
 
 
 def _env_flag(name: str) -> bool:
@@ -139,23 +129,6 @@ class BlockSizes:
         self.block_kv_compute = (
             block_kv_compute if block_kv_compute is not None else block_kv
         )
-
-
-def _attention_cost_estimate(
-    num_heads: int,
-    q_len: int,
-    kv_len: int,
-    head_dim_qk: int,
-    head_dim_v: int,
-    bytes_accessed: int,
-) -> pl.CostEstimate:
-    scores = num_heads * q_len * kv_len
-    flops = 2 * scores * (head_dim_qk + head_dim_v)
-    return pl.CostEstimate(
-        flops=int(flops),
-        transcendentals=int(scores),
-        bytes_accessed=int(bytes_accessed),
-    )
 
 
 def _flash_attention_kernel(
@@ -355,8 +328,7 @@ def _resolve_compiler_flags(
     uniform_fixed_m: bool | None,
     disable_bounds_checks: bool | None,
     skip_device_barrier: bool | None,
-    cost_estimate: bool | None,
-) -> tuple[bool, bool, bool, bool]:
+) -> tuple[bool, bool, bool]:
     fast_compiler = _env_flag(ATTN_FAST_COMPILER_PARAMS_ENV)
     use_uniform = (
         _env_flag(ATTN_UNIFORM_FIXED_M_ENV)
@@ -364,21 +336,12 @@ def _resolve_compiler_flags(
         else bool(uniform_fixed_m)
     )
     use_disable_bc = (
-        (fast_compiler or _env_flag(ATTN_DISABLE_BOUNDS_CHECKS_ENV))
-        if disable_bounds_checks is None
-        else bool(disable_bounds_checks)
+        fast_compiler if disable_bounds_checks is None else bool(disable_bounds_checks)
     )
     use_skip_barrier = (
-        (fast_compiler or _env_flag(ATTN_SKIP_DEVICE_BARRIER_ENV))
-        if skip_device_barrier is None
-        else bool(skip_device_barrier)
+        fast_compiler if skip_device_barrier is None else bool(skip_device_barrier)
     )
-    use_cost_est = (
-        _env_flag(ATTN_COST_ESTIMATE_ENV)
-        if cost_estimate is None
-        else bool(cost_estimate)
-    )
-    return use_uniform, use_disable_bc, use_skip_barrier, use_cost_est
+    return use_uniform, use_disable_bc, use_skip_barrier
 
 
 def _splash_attention_forward(
@@ -398,20 +361,13 @@ def _splash_attention_forward(
     skip_uniform_cond: bool = False,
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
-    cost_estimate: bool | None = None,
     interpret: bool = False,
 ) -> Any:
     """Invokes the Pallas splash attention kernel on one device item."""
-    (
-        eff_uniform,
-        eff_disable_bc,
-        eff_skip_barrier,
-        eff_cost_est,
-    ) = _resolve_compiler_flags(
+    eff_uniform, eff_disable_bc, eff_skip_barrier = _resolve_compiler_flags(
         uniform_fixed_m=uniform_fixed_m,
         disable_bounds_checks=disable_bounds_checks,
         skip_device_barrier=skip_device_barrier,
-        cost_estimate=cost_estimate,
     )
 
     bq, bkv = block_sizes.block_q, block_sizes.block_kv
@@ -520,21 +476,6 @@ def _splash_attention_forward(
     }
     if interpret:
         pallas_kwargs["interpret"] = True
-    if eff_cost_est:
-        itemsize = q.dtype.itemsize
-        head_dims = head_dim_qk + head_dim_v
-        bytes_acc = itemsize * (
-            num_q_heads * actual_q_seq_len * head_dims
-            + grid_height * num_kv_heads * actual_kv_seq_len * head_dims
-        )
-        pallas_kwargs["cost_estimate"] = _attention_cost_estimate(
-            num_q_heads,
-            actual_q_seq_len,
-            actual_kv_seq_len,
-            head_dim_qk,
-            head_dim_v,
-            bytes_acc,
-        )
 
     def _invoke(fixed: bool, uniform: bool, operand):
         mk_op, q_op, k_op, v_op = operand
@@ -605,7 +546,6 @@ def _flash_attention_impl(
     qk_prescaled: bool | None,
     zero_q_pad: bool | None,
     block_q_override: int | None,
-    cost_estimate: bool | None,
     interpret: bool,
 ) -> jax.Array:
     """Shared device-local splash attention driver for BSHD and BHSD layouts."""
@@ -637,9 +577,7 @@ def _flash_attention_impl(
     )
     use_fixed_m = use_fixed_m and kv_orig_len > bsizes.block_kv
 
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     if use_prescale:
         score_scale = 1.0
     else:
@@ -694,7 +632,6 @@ def _flash_attention_impl(
             uniform_fixed_m=uniform_fixed_m,
             disable_bounds_checks=disable_bounds_checks,
             skip_device_barrier=skip_device_barrier,
-            cost_estimate=cost_estimate,
             interpret=interpret,
         )
 
@@ -718,7 +655,6 @@ def flash_attention_bshd(
     qk_prescaled: bool | None = None,
     zero_q_pad: bool | None = None,
     block_q_override: int | None = None,
-    cost_estimate: bool | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Device-local custom splash attention on ``(B, S, H, D)`` inputs."""
@@ -737,7 +673,6 @@ def flash_attention_bshd(
         qk_prescaled=qk_prescaled,
         zero_q_pad=zero_q_pad,
         block_q_override=block_q_override,
-        cost_estimate=cost_estimate,
         interpret=interpret,
     )
 
@@ -757,7 +692,6 @@ def flash_attention_bhsd(
     qk_prescaled: bool | None = None,
     zero_q_pad: bool | None = None,
     block_q_override: int | None = None,
-    cost_estimate: bool | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Device-local custom splash attention on ``(B, H, S, D)`` inputs."""
@@ -776,7 +710,6 @@ def flash_attention_bhsd(
         qk_prescaled=qk_prescaled,
         zero_q_pad=zero_q_pad,
         block_q_override=block_q_override,
-        cost_estimate=cost_estimate,
         interpret=interpret,
     )
 
@@ -861,9 +794,7 @@ def residual_flash_attention_bhsd(
     bsizes = _local_blocks(q_orig_len, kv_orig_len, **block_cfg)
     eff_fixed = use_fixed_m and kv_orig_len > bsizes.block_kv
 
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     if use_prescale:
         score_scale = 1.0
     else:
@@ -1012,22 +943,11 @@ def _splash_attention_uly_split_forward(
     full_tiles: int,
     tail_lens: tuple[int, ...],
     score_scale: float,
-    uniform_fixed_m: bool,
-    o_init: jax.Array | None = None,
-    l_init: jax.Array | None = None,
-    emit_norm_dtype: Any | None = None,
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """5D-grid native Ulysses-split splash kernel over ``(U * H_u, S_local, D)``."""
-    if (o_init is None) != (l_init is None):
-        raise ValueError("o_init and l_init must either both be set or both be None")
-    has_init = o_init is not None and l_init is not None
-    emit_norm = emit_norm_dtype is not None
-    if (has_init or emit_norm) and not uniform_fixed_m:
-        raise ValueError("o_init and emit_norm_dtype require uniform_fixed_m=True")
-
     total_q_heads, s_local, head_dim_qk = q.shape
     total_kv_heads, _, head_dim_v = v.shape
     num_q_heads = total_q_heads // uly_size
@@ -1038,11 +958,10 @@ def _splash_attention_uly_split_forward(
     s_main = full_tiles * bkv
     tot_tail = sum(tail_lens)
 
-    _, eff_disable_bc, eff_skip_barrier, _ = _resolve_compiler_flags(
-        uniform_fixed_m=uniform_fixed_m,
+    _, eff_disable_bc, eff_skip_barrier = _resolve_compiler_flags(
+        uniform_fixed_m=False,
         disable_bounds_checks=disable_bounds_checks,
         skip_device_barrier=skip_device_barrier,
-        cost_estimate=False,
     )
 
     has_tail = tot_tail > 0
@@ -1071,8 +990,6 @@ def _splash_attention_uly_split_forward(
         k_tail = None
         v_tail = None
 
-    skip_m = uniform_fixed_m
-
     def _kern(mk_ref, q_ref, k_ref, v_ref, *refs):
         float32 = jnp.float32
         sv_dims = (((0,), (0,)), ((), ()))
@@ -1082,41 +999,25 @@ def _splash_attention_uly_split_forward(
             idx += 2
         else:
             kt_ref = vt_ref = None
-        if has_init:
-            oi_ref, li_ref = refs[idx], refs[idx + 1]
-            idx += 2
-        else:
-            oi_ref = li_ref = None
-        if emit_norm:
-            m_sc = None
-            l_sc, o_sc, o_out = refs[idx : idx + 3]
-            m_out = None
-            l_out = None
-        elif skip_m:
-            m_sc = None
-            l_sc, o_sc, o_out, l_out = refs[idx : idx + 4]
-            m_out = None
-        else:
-            m_sc, l_sc, o_sc, o_out, m_out, l_out = refs[idx : idx + 6]
+        m_sc, l_sc, o_sc, o_out, m_out, l_out = refs[idx : idx + 6]
 
         h = pl.program_id(0)
         uk = pl.program_id(3)
         j = pl.program_id(4)
-        is_fixed = True if uniform_fixed_m else (mk_ref[1, h] > 0.5)
+        is_fixed = mk_ref[1, h] > 0.5
 
         @pl.when((uk == 0) & (j == 0))
         def init():
             o_sc[...] = jnp.zeros_like(o_sc)
             l_sc[...] = jnp.zeros_like(l_sc)
-            if m_sc is not None:
 
-                @pl.when(is_fixed)
-                def init_fixed():
-                    m_sc[...] = jnp.full_like(m_sc, mk_ref[0, h] - FIXED_M_RECENTER)
+            @pl.when(is_fixed)
+            def init_fixed():
+                m_sc[...] = jnp.full_like(m_sc, mk_ref[0, h] - FIXED_M_RECENTER)
 
-                @pl.when(jnp.logical_not(is_fixed))
-                def init_online():
-                    m_sc[...] = jnp.full_like(m_sc, DEFAULT_MASK_VALUE)
+            @pl.when(jnp.logical_not(is_fixed))
+            def init_online():
+                m_sc[...] = jnp.full_like(m_sc, DEFAULT_MASK_VALUE)
 
         def _upd(k_chunk, v_chunk, *, fixed: bool, valid_len: int | None = None):
             q_tile = q_ref[...]
@@ -1143,7 +1044,6 @@ def _splash_attention_uly_split_forward(
                     v_chunk, s_cast, sv_dims, preferred_element_type=float32
                 )
                 return
-            assert m_sc is not None
             if valid_len is not None:
                 qk_mask = (
                     lax.broadcasted_iota(jnp.int32, qk_scaled.shape, 0) < valid_len
@@ -1166,17 +1066,13 @@ def _splash_attention_uly_split_forward(
                 sk = pl.ds(k_idx * bkv_compute, bkv_compute)
                 _upd(k_ref[sk, :], v_ref[sk, :], fixed=fixed)
 
-        if uniform_fixed_m:
+        @pl.when(is_fixed)
+        def body_fixed():
             _run_main(True)
-        else:
 
-            @pl.when(is_fixed)
-            def body_fixed():
-                _run_main(True)
-
-            @pl.when(jnp.logical_not(is_fixed))
-            def body_online():
-                _run_main(False)
+        @pl.when(jnp.logical_not(is_fixed))
+        def body_online():
+            _run_main(False)
 
         def _run_tail(fixed: bool):
             assert kt_ref is not None and vt_ref is not None
@@ -1203,42 +1099,18 @@ def _splash_attention_uly_split_forward(
         @pl.when((uk == uly_size - 1) & (j == full_tiles - 1))
         def end():
             if has_tail:
-                if uniform_fixed_m:
+
+                @pl.when(is_fixed)
+                def tail_fixed():
                     _run_tail(True)
-                else:
 
-                    @pl.when(is_fixed)
-                    def tail_fixed():
-                        _run_tail(True)
+                @pl.when(jnp.logical_not(is_fixed))
+                def tail_online():
+                    _run_tail(False)
 
-                    @pl.when(jnp.logical_not(is_fixed))
-                    def tail_online():
-                        _run_tail(False)
-
-            if emit_norm:
-                if has_init:
-                    assert oi_ref is not None and li_ref is not None
-                    o_tot = o_sc[...] + oi_ref[...]
-                    l_tot = l_sc[...] + li_ref[...]
-                else:
-                    o_tot = o_sc[...]
-                    l_tot = l_sc[...]
-                l_safe = jnp.maximum(l_tot, LSE_EPS)
-                inv_l = 1.0 / l_safe
-                o_norm = jnp.where(l_tot[0:1, :] > 0.0, o_tot * inv_l[0:1, :], 0.0)
-                o_out[...] = o_norm.astype(emit_norm_dtype)
-            else:
-                if has_init:
-                    assert oi_ref is not None and li_ref is not None
-                    o_out[...] = o_sc[...] + oi_ref[...]
-                    assert l_out is not None
-                    l_out[...] = l_sc[...] + li_ref[...]
-                else:
-                    o_out[...] = o_sc[...]
-                    if m_out is not None and m_sc is not None:
-                        m_out[...] = m_sc[...]
-                    assert l_out is not None
-                    l_out[...] = l_sc[...]
+            o_out[...] = o_sc[...]
+            m_out[...] = m_sc[...]
+            l_out[...] = l_sc[...]
 
     in_specs = [
         pl.BlockSpec(
@@ -1281,56 +1153,22 @@ def _splash_attention_uly_split_forward(
     def out_map(h, uq, i, uk, j, *_):
         return (uq * num_q_heads + h, 0, i)
 
-    if has_init:
-        in_specs.extend(
-            [
-                pl.BlockSpec((None, head_dim_v, bq), out_map),
-                pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
-            ]
-        )
-        call_args.extend([o_init, l_init])
-
-    if emit_norm:
-        out_shapes = [
-            jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
-            jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
-            jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), emit_norm_dtype),
-        ]
-        out_specs = [
-            pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
-            pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
-            pl.BlockSpec((None, head_dim_v, bq), out_map),
-        ]
-    elif skip_m:
-        out_shapes = [
-            jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
-            jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
-            jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), jnp.float32),
-            jax.ShapeDtypeStruct((total_q_heads, NUM_SUBLANES, s_local), jnp.float32),
-        ]
-        out_specs = [
-            pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
-            pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
-            pl.BlockSpec((None, head_dim_v, bq), out_map),
-            pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
-        ]
-    else:
-        out_shapes = [
-            jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
-            jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
-            jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
-            jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), jnp.float32),
-            jax.ShapeDtypeStruct((total_q_heads, NUM_SUBLANES, s_local), jnp.float32),
-            jax.ShapeDtypeStruct((total_q_heads, NUM_SUBLANES, s_local), jnp.float32),
-        ]
-        out_specs = [
-            pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
-            pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
-            pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
-            pl.BlockSpec((None, head_dim_v, bq), out_map),
-            pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
-            pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
-        ]
+    out_shapes = [
+        jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
+        jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
+        jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
+        jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), jnp.float32),
+        jax.ShapeDtypeStruct((total_q_heads, NUM_SUBLANES, s_local), jnp.float32),
+        jax.ShapeDtypeStruct((total_q_heads, NUM_SUBLANES, s_local), jnp.float32),
+    ]
+    out_specs = [
+        pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
+        pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
+        pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
+        pl.BlockSpec((None, head_dim_v, bq), out_map),
+        pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
+        pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
+    ]
 
     compiler_kwargs: dict[str, Any] = {
         "dimension_semantics": (
@@ -1362,12 +1200,6 @@ def _splash_attention_uly_split_forward(
         pallas_kwargs["interpret"] = True
 
     all_out = pl.pallas_call(_kern, **pallas_kwargs)(*call_args)
-    if emit_norm:
-        o_raw = all_out[2]
-        return o_raw, o_raw, o_raw
-    if skip_m:
-        o_raw, l_raw = all_out[2], all_out[3]
-        return o_raw, l_raw, l_raw
     return all_out[3], all_out[4], all_out[5]
 
 
@@ -1380,12 +1212,7 @@ def residual_flash_attention_uly_split_bhsd(
     mk: jax.Array,
     scale: float | None = None,
     kv_seq_len: int | None = None,
-    uniform_fixed_m: bool = True,
     qk_prescaled: bool | None = None,
-    o_init: jax.Array | None = None,
-    l_init: jax.Array | None = None,
-    emit_norm_dtype: Any | None = None,
-    raw_l: bool = False,
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
     zero_q_pad: bool | None = None,
@@ -1397,13 +1224,6 @@ def residual_flash_attention_uly_split_bhsd(
     Consumes ``(B, U * H_u, S_local, D)`` directly from ``all_to_all(split=0,
     concat=0)`` and returns ``(o_un, m, l)`` in ``(B, U * H_u, D|1, S_local)``
     with ``S_local`` minor for zero-transpose reverse ``all_to_all``.
-
-    When ``emit_norm_dtype`` is provided (requiring ``uniform_fixed_m=True``),
-    optional ``(o_init, l_init)`` from prior ring hops are added and normalized
-    in VMEM, emitting ``o`` directly in ``emit_norm_dtype`` with no extra HBM
-    pass. When ``raw_l=True`` (and ``emit_norm_dtype is None``), ``l`` keeps
-    its un-sliced ``(B, U * H_u, NUM_SUBLANES, S_local)`` shape for direct
-    handoff as ``l_init`` to the next ring hop.
     """
     _, _, s_local, head_dim = query.shape
     plan = _uly_split_plan(
@@ -1422,9 +1242,7 @@ def residual_flash_attention_uly_split_bhsd(
         )
     bsizes, full_tiles, tail_lens = plan
 
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
+    use_prescale = bool(qk_prescaled)
     if use_prescale:
         score_scale = 1.0
     else:
@@ -1435,61 +1253,23 @@ def residual_flash_attention_uly_split_bhsd(
     k = key.astype(jnp.bfloat16)
     v = value.astype(jnp.bfloat16)
 
-    if o_init is not None or l_init is not None:
-        if o_init is None or l_init is None:
-            raise ValueError("o_init and l_init must either both be set or both None")
-
-        def _kernel_3d_init(q_3d, k_3d, v_3d, oi_3d, li_3d):
-            return _splash_attention_uly_split_forward(
-                q_3d,
-                k_3d,
-                v_3d,
-                mk,
-                bsizes,
-                uly_size=uly_size,
-                full_tiles=full_tiles,
-                tail_lens=tail_lens,
-                score_scale=score_scale,
-                uniform_fixed_m=uniform_fixed_m,
-                o_init=oi_3d,
-                l_init=li_3d,
-                emit_norm_dtype=emit_norm_dtype,
-                disable_bounds_checks=disable_bounds_checks,
-                skip_device_barrier=skip_device_barrier,
-                interpret=interpret,
-            )
-
-        o_raw, m_raw, l_raw = jax.vmap(
-            _kernel_3d_init, in_axes=(0, 0, 0, 0, 0), out_axes=0
-        )(q, k, v, o_init, l_init)
-    else:
-
-        def _kernel_3d(q_3d, k_3d, v_3d):
-            return _splash_attention_uly_split_forward(
-                q_3d,
-                k_3d,
-                v_3d,
-                mk,
-                bsizes,
-                uly_size=uly_size,
-                full_tiles=full_tiles,
-                tail_lens=tail_lens,
-                score_scale=score_scale,
-                uniform_fixed_m=uniform_fixed_m,
-                emit_norm_dtype=emit_norm_dtype,
-                disable_bounds_checks=disable_bounds_checks,
-                skip_device_barrier=skip_device_barrier,
-                interpret=interpret,
-            )
-
-        o_raw, m_raw, l_raw = jax.vmap(_kernel_3d, in_axes=(0, 0, 0), out_axes=0)(
-            q, k, v
+    def _kernel_3d(q_3d, k_3d, v_3d):
+        return _splash_attention_uly_split_forward(
+            q_3d,
+            k_3d,
+            v_3d,
+            mk,
+            bsizes,
+            uly_size=uly_size,
+            full_tiles=full_tiles,
+            tail_lens=tail_lens,
+            score_scale=score_scale,
+            disable_bounds_checks=disable_bounds_checks,
+            skip_device_barrier=skip_device_barrier,
+            interpret=interpret,
         )
 
-    if emit_norm_dtype is not None:
-        return o_raw, m_raw, l_raw
-    if raw_l:
-        return o_raw, m_raw, l_raw
+    o_raw, m_raw, l_raw = jax.vmap(_kernel_3d, in_axes=(0, 0, 0), out_axes=0)(q, k, v)
     return o_raw, m_raw[:, :, 0:1, :], l_raw[:, :, 0:1, :]
 
 
