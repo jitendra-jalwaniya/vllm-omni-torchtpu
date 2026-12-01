@@ -358,7 +358,7 @@ def test_hook_dispatch_kn_pack_and_kv_cache_and_fallback(
     x = _tpu((torch.randn(batch, sq, dim) * 0.3).to(torch.bfloat16))
     enc = _tpu((torch.randn(batch, skv, dim) * 0.3).to(torch.bfloat16))
 
-    # Populate _tpu_weight_kn_2d on to_q (simulating WAN_KN_PACK)
+    # Populate _tpu_weight_kn_2d on to_q (as wan_kn_tile_pack.packed_kn_2d does)
     w_q_kn = _tpu(blk.attn2.to_q.weight.as_subclass(torch.Tensor).t().contiguous())
     blk.attn2.to_q._tpu_weight_kn_2d = (blk.attn2.to_q.weight, w_q_kn)
 
