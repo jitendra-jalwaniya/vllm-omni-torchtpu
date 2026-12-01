@@ -276,9 +276,7 @@ def _install_fake_upstream(
 def test_default_off_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
     for env in (
         wan_nondit_dispatch.WAN_NONDIT_OPT_ENV,
-        wan_nondit_dispatch.WAN_UMT5_MASK_OPT_ENV,
-        wan_nondit_dispatch.WAN_ASYNC_PREPARE_LATENTS_ENV,
-        wan_nondit_dispatch.WAN_VAE_DISPATCH_OPT_ENV,
+        wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
     ):
         monkeypatch.delenv(env, raising=False)
     refs = _install_fake_upstream(monkeypatch)
@@ -349,7 +347,7 @@ def test_vae_dtype_cache_and_apply_invalidation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     refs = _install_fake_upstream(monkeypatch)
-    monkeypatch.setenv(wan_nondit_dispatch.WAN_VAE_DISPATCH_OPT_ENV, "1")
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_NONDIT_OPT_ENV, "1")
     wan_nondit_dispatch.patch_wan_nondit_dispatch()
 
     vae = refs["akw"].AutoencoderKLWan()

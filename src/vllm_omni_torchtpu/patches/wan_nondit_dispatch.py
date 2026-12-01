@@ -13,27 +13,22 @@
 # limitations under the License.
 """Opt-in non-DiT transition & dispatch optimizations for Wan2.2 on TPU.
 
-All optimizations are **100% math-exact (0-ULP bit-identical)** and **default OFF**.
-Master flag: ``VLLM_OMNI_TPU_WAN_NONDIT_OPT=1`` enables all sub-optimizations
-unless overridden individually (`=0`), or each sub-optimization can be enabled
-individually:
+All optimizations are **100% math-exact (0-ULP bit-identical)** and **default OFF**,
+gated by ``VLLM_OMNI_TPU_WAN_NONDIT_OPT=1`` and ``VLLM_OMNI_TPU_WAN_E2_GAPS_OPT=1``:
 
-1. ``VLLM_OMNI_TPU_WAN_UMT5_MASK_OPT`` (UMT5 padding-mask D2H sync removal):
-   Avoids ``transformers.masking_utils._ignore_bidirectional_mask_sdpa`` calling
-   ``padding_mask.all()`` (``aten::is_nonzero -> CopyTpuToCpu``) by pre-computing
-   the scalar ``all_ones`` boolean on CPU right inside ``encode_prompt`` before
-   ``.to(device)`` (~3-5 ms saved per request across pos+neg UMT5 calls).
-2. ``VLLM_OMNI_TPU_WAN_ASYNC_PREPARE_LATENTS`` (async CPU RNG overlap):
-   Runs CPU ``randn_tensor`` for ``prepare_latents`` on a dedicated background
-   worker thread concurrently with ``encode_prompt`` (while TPU executes UMT5),
-   eliminating ~17 ms of sequential CPU RNG wait in the Text->DiT transition
-   while keeping the exact CPU ``torch.Generator`` sequence bit-identical.
-3. ``VLLM_OMNI_TPU_WAN_VAE_DISPATCH_OPT`` (DiT->VAE & early VAE chunk bubbles):
-   - Fast single-parameter ``AutoencoderKLWan.dtype`` probe (~1.8 ms -> ~1 us,
-     replacing full-module ``get_parameter_dtype`` scans).
-   - Non-blocking ``synchronize_tensors(..., wait=False)`` midpoint flush after
-     ``WanDecoder3d.up_blocks[mid]`` to keep TPU fed during small early VAE
-     chunks (`t=0,1,2`, where host dispatch would otherwise stall TPU ~22 ms).
+Under ``VLLM_OMNI_TPU_WAN_NONDIT_OPT=1``:
+1. UMT5 padding-mask D2H sync removal: avoids ``padding_mask.all()``
+   (``CopyTpuToCpu``) inside ``transformers.masking_utils._ignore_bidirectional_mask_sdpa``
+   by pre-computing ``all_ones`` on CPU inside ``encode_prompt``.
+2. Async CPU RNG overlap: runs CPU ``randn_tensor`` for ``prepare_latents``
+   concurrently with ``encode_prompt``.
+3. DiT->VAE & early VAE chunk bubbles: fast single-parameter
+   ``AutoencoderKLWan.dtype`` probe and non-blocking midpoint flush after
+   ``WanDecoder3d.up_blocks[mid]``.
+
+Under ``VLLM_OMNI_TPU_WAN_E2_GAPS_OPT=1``:
+- Exact FP32/BF16 onehot UMT5 relative position bias, pre-tokenization + CFG
+  rank branch-only text encoding, and flat 1-D latents H2D copy.
 """
 
 from __future__ import annotations
@@ -50,20 +45,12 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 WAN_NONDIT_OPT_ENV = "VLLM_OMNI_TPU_WAN_NONDIT_OPT"
-WAN_UMT5_MASK_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_MASK_OPT"
-WAN_ASYNC_PREPARE_LATENTS_ENV = "VLLM_OMNI_TPU_WAN_ASYNC_PREPARE_LATENTS"
-WAN_VAE_DISPATCH_OPT_ENV = "VLLM_OMNI_TPU_WAN_VAE_DISPATCH_OPT"
 WAN_E2_GAPS_OPT_ENV = "VLLM_OMNI_TPU_WAN_E2_GAPS_OPT"
-WAN_UMT5_BIAS_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_BIAS_OPT"
-WAN_UMT5_PRETOK_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_PRETOK_OPT"
-WAN_UMT5_CFG_BRANCH_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_CFG_BRANCH_OPT"
-WAN_FLAT_LATENTS_H2D_ENV = "VLLM_OMNI_TPU_WAN_FLAT_LATENTS_H2D"
 
 _PATCHED_ATTR = "_tpu_wan_nondit_patched"
 _MASK_TAG_ATTR = "_tpu_mask_all_ones"
 _VAE_HOOK_ATTR = "_tpu_wan_vae_mid_flush_hooked"
 _VAE_DTYPE_PROBE_ATTR = "_tpu_dtype_probe_param"
-_UMT5_BIAS_CACHE_ATTR = "_tpu_cached_rel_pos_bias"
 _UMT5_PRETOK_ATTR = "_tpu_pretok_encode"
 _UMT5_CFG_FWD_ATTR = "_tpu_umt5_cfg_branch_fwd"
 _ASYNC_LATENTS_CTX = threading.local()
@@ -77,29 +64,11 @@ _UMT5_ONEHOT_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
 _UMT5_ONEHOT_MAX_ENTRIES = 8
 
 
-def _flag_enabled(name: str, *, default_env: str = WAN_NONDIT_OPT_ENV) -> bool:
+def _flag_enabled(name: str) -> bool:
     raw = os.environ.get(name)
     if raw is not None and raw.strip() != "":
         return raw.strip().lower() not in ("0", "false", "no", "off")
-    if default_env:
-        master = os.environ.get(default_env)
-        if master is not None and master.strip() != "":
-            return master.strip().lower() not in ("0", "false", "no", "off")
     return False
-
-
-def _umt5_bias_mode() -> str:
-    raw = os.environ.get(WAN_UMT5_BIAS_OPT_ENV)
-    if raw is None or raw.strip() == "":
-        return "cache" if _flag_enabled(WAN_E2_GAPS_OPT_ENV, default_env="") else ""
-    val = raw.strip().lower()
-    if val in ("0", "false", "no", "off"):
-        return ""
-    if val == "onehot":
-        return "onehot"
-    if val in ("1", "true", "yes", "on", "cache"):
-        return "cache"
-    return ""
 
 
 def _maybe_sync_tensors(tensors: list[torch.Tensor], *, wait: bool = False) -> None:
@@ -124,7 +93,7 @@ def _get_randn_executor() -> ThreadPoolExecutor:
 
 def _patch_umt5_no_d2h_mask() -> bool:
     """Eliminate ``padding_mask.all()`` D2H sync inside UMT5 bidirectional SDPA."""
-    if not _flag_enabled(WAN_UMT5_MASK_OPT_ENV):
+    if not _flag_enabled(WAN_NONDIT_OPT_ENV):
         return False
 
     try:
@@ -329,7 +298,7 @@ def _expected_t2v_latent_shape(
 
 def _patch_async_prepare_latents() -> bool:
     """Overlap CPU ``randn_tensor`` in ``prepare_latents`` with ``encode_prompt``."""
-    if not _flag_enabled(WAN_ASYNC_PREPARE_LATENTS_ENV):
+    if not _flag_enabled(WAN_NONDIT_OPT_ENV):
         return False
 
     try:
@@ -374,9 +343,7 @@ def _patch_async_prepare_latents() -> bool:
                     and tuple(state["shape"]) == expected_shape
                     and _same_generator_spec(state["generator"], generator)
                 ):
-                    if _flag_enabled(
-                        WAN_FLAT_LATENTS_H2D_ENV, default_env=WAN_E2_GAPS_OPT_ENV
-                    ):
+                    if _flag_enabled(WAN_E2_GAPS_OPT_ENV):
                         return (
                             latents_cpu.contiguous()
                             .view(-1)
@@ -464,7 +431,7 @@ def _patch_async_prepare_latents() -> bool:
 
 def _patch_vae_dispatch_opt() -> bool:
     """Eliminate VAE full-model ``dtype`` scan and early-chunk host stalls."""
-    if not _flag_enabled(WAN_VAE_DISPATCH_OPT_ENV):
+    if not _flag_enabled(WAN_NONDIT_OPT_ENV):
         return False
 
     try:
@@ -605,7 +572,7 @@ def _get_umt5_onehot_t(
 
 
 def _patch_umt5_bias_opt() -> bool:
-    if not _umt5_bias_mode():
+    if not _flag_enabled(WAN_E2_GAPS_OPT_ENV):
         return False
     try:
         from transformers.models.umt5.modeling_umt5 import UMT5Attention
@@ -624,11 +591,10 @@ def _patch_umt5_bias_opt() -> bool:
         device: torch.device | str | None = None,
         past_seen_tokens: int = 0,
     ) -> torch.Tensor:
-        mode = _umt5_bias_mode()
         bias_mod = getattr(self, "relative_attention_bias", None)
         weight = getattr(bias_mod, "weight", None)
         if (
-            not mode
+            not _flag_enabled(WAN_E2_GAPS_OPT_ENV)
             or weight is None
             or weight.ndim != 2
             or (weight.requires_grad and torch.is_grad_enabled())
@@ -668,34 +634,6 @@ def _patch_umt5_bias_opt() -> bool:
                 device=device,
                 past_seen_tokens=past_seen_tokens,
             )
-
-        if mode == "cache":
-            cache_key = (
-                int(query_length),
-                int(key_length),
-                int(past_seen_tokens),
-                is_decoder,
-                num_buckets,
-                max_distance,
-                str(target_device),
-                weight.dtype,
-                tuple(weight.shape),
-                int(weight._version),
-                int(weight.data_ptr()),
-            )
-            cached = getattr(self, _UMT5_BIAS_CACHE_ATTR, None)
-            if cached is not None and cached[0] == cache_key:
-                return cached[1]
-            values = orig_compute_bias(
-                self,
-                query_length,
-                key_length,
-                device=target_device,
-                past_seen_tokens=past_seen_tokens,
-            ).detach()
-            _maybe_sync_tensors([values], wait=False)
-            setattr(self, _UMT5_BIAS_CACHE_ATTR, (cache_key, values))
-            return values
 
         oh_t = _get_umt5_onehot_t(
             self,
@@ -789,7 +727,7 @@ def _can_split_cfg_text_encode(pipeline: Any, req: Any) -> bool:
 
 
 def _active_cfg_branch_only() -> str | None:
-    if not _flag_enabled(WAN_UMT5_CFG_BRANCH_OPT_ENV, default_env=WAN_E2_GAPS_OPT_ENV):
+    if not _flag_enabled(WAN_E2_GAPS_OPT_ENV):
         return None
     if not getattr(_CFG_BRANCH_CTX, "allow_branch_only", False):
         return None
@@ -840,7 +778,7 @@ def _finalize_t5_embeds(
 
 
 def _patch_umt5_pretok_opt() -> bool:
-    if not _flag_enabled(WAN_UMT5_PRETOK_OPT_ENV, default_env=WAN_E2_GAPS_OPT_ENV):
+    if not _flag_enabled(WAN_E2_GAPS_OPT_ENV):
         return False
     try:
         from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
@@ -862,7 +800,7 @@ def _patch_umt5_pretok_opt() -> bool:
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not _flag_enabled(WAN_UMT5_PRETOK_OPT_ENV, default_env=WAN_E2_GAPS_OPT_ENV):
+        if not _flag_enabled(WAN_E2_GAPS_OPT_ENV):
             return orig_encode(
                 self,
                 prompt,
@@ -990,12 +928,12 @@ def patch_wan_nondit_dispatch() -> None:
     if _patch_umt5_no_d2h_mask():
         applied.append("umt5_no_d2h_mask")
     if _patch_umt5_bias_opt():
-        applied.append(f"umt5_bias_opt:{_umt5_bias_mode()}")
+        applied.append("umt5_bias_opt:onehot")
     if _patch_umt5_pretok_opt():
         applied.append("umt5_pretok_opt")
     if _patch_async_prepare_latents():
         applied.append("async_prepare_latents")
-        if _flag_enabled(WAN_FLAT_LATENTS_H2D_ENV, default_env=WAN_E2_GAPS_OPT_ENV):
+        if _flag_enabled(WAN_E2_GAPS_OPT_ENV):
             applied.append("flat_latents_h2d")
     if _patch_vae_dispatch_opt():
         applied.append("vae_dispatch_opt")
