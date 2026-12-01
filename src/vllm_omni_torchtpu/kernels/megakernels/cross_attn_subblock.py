@@ -23,8 +23,6 @@ inside ONE ``pallas.jax_op`` boundary while **preserving XLA's native
 (rather than replacing them with custom Pallas GEMMs).
 
 Eliminates:
-- Standalone ``pallas::wan_layernorm`` ``tpu_custom_call`` layout fences when
-  ``..._LN2_MODE=jax`` (defaults to ``pallas`` for Wan2.2 720p),
 - Explicit ``optimization_barrier`` fences before ``to_q``,
 - Standalone PyTorch / TorchTPU dispatch boundaries between ``norm2``,
   ``to_q``, ``norm_q``, ``fused_cross_attn_q_norm``, ``to_out2``, and ``res2``.
@@ -36,7 +34,6 @@ from __future__ import annotations
 
 import functools
 import math
-import os
 import struct
 from typing import Any
 
@@ -56,10 +53,9 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 logger = init_logger(__name__)
 
 WAN_MK_CROSS_ATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN"
-WAN_MK_CROSS_ATTN_LN2_MODE_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_LN2_MODE"
 WAN_MK_CROSS_ATTN_PACK_KN_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN"
 
-_VALID_LN2_MODES = frozenset({"jax", "jax_fenced", "pallas"})
+_VALID_LN2_MODES = frozenset({"jax", "pallas"})
 _PATCHED = "_tpu_wan_mk_cross_attn_patched"
 _INSTALLED = "_tpu_wan_mk_cross_attn_installed"
 _FOREIGN_NORM2_FLAGS = ("_tpu_wan_fused_norm_adaln_wrapped",)
@@ -69,16 +65,6 @@ _KN_PACKED_2D_ATTR = "_tpu_weight_kn_2d"
 def wan_mk_cross_attn_enabled() -> bool:
     """Return whether ``VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN=1`` is active."""
     return bool(env_bool(WAN_MK_CROSS_ATTN_ENV, False)())
-
-
-def _resolve_ln2_mode() -> str:
-    mode = os.environ.get(WAN_MK_CROSS_ATTN_LN2_MODE_ENV, "pallas").strip().lower()
-    if mode not in _VALID_LN2_MODES:
-        raise ValueError(
-            f"Unsupported {WAN_MK_CROSS_ATTN_LN2_MODE_ENV}={mode!r}; "
-            f"expected one of {sorted(_VALID_LN2_MODES)}."
-        )
-    return mode
 
 
 def _pack_kn_requested() -> bool:
@@ -139,8 +125,6 @@ def cross_attn_subblock_bshd(
             normed * ln2_w.astype(jnp.float32)[None, None, :]
             + ln2_b.astype(jnp.float32)[None, None, :]
         ).astype(x.dtype)
-        if ln2_mode == "jax_fenced":
-            h_norm = lax.optimization_barrier(h_norm)
 
     q_contract = ((2,), (0,)) if q_kn else ((2,), (1,))
     q_raw = lax.dot_general(
@@ -617,9 +601,9 @@ def maybe_run_wan_cross_attn_subblock(
     ):
         return None
 
-    ln2_mode = _resolve_ln2_mode()
-    if ln2_mode == "pallas" and (dim % 128 != 0 or jax.default_backend() != "tpu"):
-        ln2_mode = "jax"
+    ln2_mode = (
+        "pallas" if (dim % 128 == 0 and jax.default_backend() == "tpu") else "jax"
+    )
 
     softmax_scale = float(
         getattr(attn2.attn, "softmax_scale", 1.0 / math.sqrt(attn2.head_dim))
@@ -723,7 +707,6 @@ def patch_wan_cross_attn_subblock() -> None:
     """Install the opt-in single-``jax_op`` cross-attention sub-block."""
     if not wan_mk_cross_attn_enabled():
         return
-    ln2_mode = _resolve_ln2_mode()
 
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
         WanTransformerBlock,
@@ -743,8 +726,7 @@ def patch_wan_cross_attn_subblock() -> None:
     WanTransformerBlock._tpu_orig_mk_cross_attn_block_forward = orig_block_forward  # type: ignore[attr-defined]
     WanTransformerBlock.forward = _mk_cross_attn_block_forward  # type: ignore[method-assign]
     logger.info(
-        "Applied TPU patch: %s (cross-attn subblock, ln2_mode=%s, pack_kn=%s).",
+        "Applied TPU patch: %s (cross-attn subblock, pack_kn=%s).",
         WAN_MK_CROSS_ATTN_ENV,
-        ln2_mode,
         _pack_kn_requested(),
     )
