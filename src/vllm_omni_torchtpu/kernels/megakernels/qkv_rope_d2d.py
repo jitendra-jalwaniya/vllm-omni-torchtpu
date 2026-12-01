@@ -33,7 +33,6 @@ by ``ring_ulysses_bhsd(..., native_uly_split=True, qkv_already_uly_exchanged=Tru
 from __future__ import annotations
 
 import functools
-import logging
 import math
 import os
 from typing import Any
@@ -366,29 +365,7 @@ def get_qkv_rope_d2d_op(
     return op
 
 
-def _init_mk_logger() -> logging.Logger:
-    try:
-        from vllm_torchtpu.logger import init_logger  # type: ignore[import-not-found]
-
-        return init_logger(__name__)
-    except ImportError:
-        return logging.getLogger(__name__)
-
-
-_logger = _init_mk_logger()
-
 WAN_MK_QKV_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV"
-_PATCHED_ATTR = "_tpu_wan_mk_qkv_patched"
-_LOGGED_MK_QKV_ACTIVE = False
-_LOGGED_MK_QKV_BYPASS = False
-
-
-def _log_mk_qkv_bypass(reason: str) -> bool:
-    global _LOGGED_MK_QKV_BYPASS
-    if not _LOGGED_MK_QKV_BYPASS:
-        _LOGGED_MK_QKV_BYPASS = True
-        _logger.warning("wan_mk_qkv bypassed: %s", reason)
-    return False
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -428,59 +405,51 @@ def can_use_mk_qkv(
     if not wan_mk_qkv_enabled():
         return False
     if getattr(getattr(hidden_states, "device", None), "type", None) != "tpu":
-        return _log_mk_qkv_bypass(f"device={getattr(hidden_states, 'device', None)}")
+        return False
 
     import torch
 
     if hidden_states.dtype != torch.bfloat16 or hidden_states.ndim != 3:
-        return _log_mk_qkv_bypass(
-            f"dtype={hidden_states.dtype}, shape={tuple(hidden_states.shape)}"
-        )
+        return False
     batch, seq_local, dim = hidden_states.shape
     if batch != 1 or seq_local < DEFAULT_M_SUB:
-        return _log_mk_qkv_bypass(f"batch={batch}, seq_local={seq_local}")
+        return False
     if scale_msa.shape != (batch, 1, dim) or shift_msa.shape != (batch, 1, dim):
-        return _log_mk_qkv_bypass(
-            f"scale_msa={tuple(scale_msa.shape)}, shift_msa={tuple(shift_msa.shape)}"
-        )
+        return False
 
     norm1 = getattr(block, "norm1", None)
     if norm1 is None or getattr(norm1, "elementwise_affine", False):
-        return _log_mk_qkv_bypass("norm1 affine or missing")
+        return False
     if getattr(norm1, "weight", None) is not None or getattr(norm1, "bias", None) is not None:
-        return _log_mk_qkv_bypass("norm1 has weight/bias")
+        return False
 
     attn = getattr(block, "attn1", None)
     if attn is None:
-        return _log_mk_qkv_bypass("attn1 missing")
+        return False
 
     from vllm_omni_torchtpu import ring_ulysses_bhsd, rope
     from vllm_omni_torchtpu.kernels.diffusion_attention import ring_attention
 
     if not rope.can_fuse_qk_norm_rope(attn, hidden_states, rotary_emb):
-        return _log_mk_qkv_bypass("can_fuse_qk_norm_rope=False")
+        return False
     if not isinstance(rotary_emb, (tuple, list)) or len(rotary_emb) != 2:
-        return _log_mk_qkv_bypass("rotary_emb missing")
+        return False
     if rotary_emb[0] is None or rotary_emb[1] is None:
-        return _log_mk_qkv_bypass("rotary_emb contains None")
+        return False
     if attn.head_dim != 128 or dim != attn.num_heads * attn.head_dim:
-        return _log_mk_qkv_bypass(
-            f"head_dim={attn.head_dim}, heads={attn.num_heads}, dim={dim}"
-        )
+        return False
     if getattr(attn, "num_kv_heads", attn.num_heads) != attn.num_heads:
-        return _log_mk_qkv_bypass("num_kv_heads != num_heads")
+        return False
     if float(attn.norm_q.variance_epsilon) != float(attn.norm_k.variance_epsilon):
-        return _log_mk_qkv_bypass("norm_q eps != norm_k eps")
+        return False
 
     to_qkv = getattr(attn, "to_qkv", None)
     if to_qkv is None or getattr(to_qkv, "bias", None) is None:
-        return _log_mk_qkv_bypass("to_qkv or bias missing")
+        return False
     if _resolve_to_qkv_kn(to_qkv, dim) is None:
-        return _log_mk_qkv_bypass(
-            f"to_qkv.weight shape={tuple(to_qkv.weight.shape)}, dim={dim}"
-        )
+        return False
     if tuple(to_qkv.bias.shape) != (3 * dim,):
-        return _log_mk_qkv_bypass(f"to_qkv.bias shape={tuple(to_qkv.bias.shape)}")
+        return False
     to_out = getattr(attn, "to_out", None)
     if (
         to_out is None
@@ -488,28 +457,21 @@ def can_use_mk_qkv(
         or getattr(to_out, "return_bias", False)
         or not callable(getattr(attn, "dropout", None))
     ):
-        return _log_mk_qkv_bypass("to_out/dropout incompatible")
+        return False
 
     if not (
         ring_ulysses_bhsd.ring_ulysses_native_split_enabled()
         and ring_attention.ring_fixed_m_enabled()
     ):
-        return _log_mk_qkv_bypass(
-            f"native_split={ring_ulysses_bhsd.ring_ulysses_native_split_enabled()}, "
-            f"fixed_m={ring_attention.ring_fixed_m_enabled()}"
-        )
+        return False
     layout = ring_ulysses_bhsd.ring_ulysses_layout(attn, hidden_states, attn_metadata)
     if layout is None:
-        return _log_mk_qkv_bypass("ring_ulysses_layout=None")
+        return False
     _, _, uly_size = layout
     if uly_size not in (1, 2) or attn.num_heads % 2 != 0:
-        return _log_mk_qkv_bypass(f"uly_size={uly_size}, heads={attn.num_heads}")
+        return False
 
-    if seq_local % DEFAULT_BLOCK_ROWS != 0:
-        return _log_mk_qkv_bypass(
-            f"seq_local={seq_local}, block_rows={DEFAULT_BLOCK_ROWS}"
-        )
-    return True
+    return seq_local % DEFAULT_BLOCK_ROWS == 0
 
 
 def wan_self_attention_mk_qkv(
@@ -521,7 +483,6 @@ def wan_self_attention_mk_qkv(
     attn_metadata: Any = None,
 ) -> Any:
     """Fused norm1 + to_qkv + qk_norm + RoPE + stats + intra-chip D2D + ring attn."""
-    global _LOGGED_MK_QKV_ACTIVE
     from vllm_omni_torchtpu import ring_ulysses_bhsd, rope
 
     attn = block.attn1
@@ -540,17 +501,6 @@ def wan_self_attention_mk_qkv(
     q_scale = (rope._resolve_softmax_scale(attn) * LOG2_E) if prescale else 1.0
     rope._set_qk_prescaled_flag(attn, prescale)
     weights_kn = bool(_resolve_to_qkv_kn(attn.to_qkv, dim))
-    if not _LOGGED_MK_QKV_ACTIVE:
-        _LOGGED_MK_QKV_ACTIVE = True
-        _logger.info(
-            "wan_self_attention_mk_qkv ACTIVE: shape=%s layout=%s "
-            "weights_kn=%s block_rows=%s m_sub=%s",
-            tuple(hidden_states.shape),
-            layout,
-            weights_kn,
-            DEFAULT_BLOCK_ROWS,
-            DEFAULT_M_SUB,
-        )
 
     cos, sin = rotary_emb
     cos_3d = rope._table_3d(cos, seq_local, head_dim).expand(batch, seq_local, head_dim)
@@ -598,122 +548,3 @@ def wan_self_attention_mk_qkv(
     if isinstance(out, tuple):
         out = out[0]
     return attn.dropout(out)
-
-
-def patch_wan_mk_qkv() -> None:
-    """Install fused LN1+QKV+RoPE+D2D hook when WAN_MK_QKV is enabled.
-
-    When ``VLLM_OMNI_TPU_WAN_BLOCK_BOUNDARY=1``, ``wan_block_boundary.py`` owns
-    ``WanTransformerBlock.forward`` and invokes ``wan_self_attention_mk_qkv``
-    directly so block-boundary scheduling and inline residuals stay intact.
-    When block-boundary patching is disabled, wrap ``WanTransformerBlock.forward``
-    here cleanly.
-    """
-    if not wan_mk_qkv_enabled():
-        return
-    from vllm_omni_torchtpu.wan_block_boundary import wan_block_boundary_enabled
-
-    if wan_block_boundary_enabled():
-        _logger.info(
-            "Enabled %s (delegating through wan_block_boundary).",
-            WAN_MK_QKV_ENV,
-        )
-        return
-
-    from vllm_omni.diffusion.attention.backends.abstract import (
-        AttentionMetadata,
-        VideoTokenLayout,
-    )
-    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
-        WanTransformerBlock,
-    )
-
-    current = WanTransformerBlock.forward
-    if getattr(current, _PATCHED_ATTR, False):
-        return
-
-    def _mk_qkv_block_forward(
-        self: Any,
-        hidden_states: Any,
-        encoder_hidden_states: Any,
-        temb: Any,
-        rotary_emb: tuple[Any, Any],
-        hidden_states_mask: Any = None,
-        vsa_dit_seq_shape: tuple[int, int, int] | None = None,
-        preserve_vsa_all_blocks: bool = False,
-    ) -> Any:
-        if temb.ndim == 4:
-            return current(
-                self,
-                hidden_states,
-                encoder_hidden_states,
-                temb,
-                rotary_emb,
-                hidden_states_mask=hidden_states_mask,
-                vsa_dit_seq_shape=vsa_dit_seq_shape,
-                preserve_vsa_all_blocks=preserve_vsa_all_blocks,
-            )
-        shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
-            self.scale_shift_table + temb
-        ).chunk(6, dim=1)
-        self_attn_extra: dict[str, Any] = {}
-        if vsa_dit_seq_shape is not None:
-            self_attn_extra["vsa_dit_seq_shape"] = vsa_dit_seq_shape
-        if preserve_vsa_all_blocks:
-            self_attn_extra["preserve_vsa_all_blocks"] = True
-        video_layout = None
-        if vsa_dit_seq_shape is not None:
-            grid = tuple(int(dim) for dim in vsa_dit_seq_shape)
-            video_layout = VideoTokenLayout(
-                prefix_len=0, latent_grid=grid, used_len=math.prod(grid)
-            )
-        self_attn_metadata = AttentionMetadata(
-            attn_mask=hidden_states_mask,
-            extra=self_attn_extra,
-            video_layout=video_layout,
-        )
-        if can_use_mk_qkv(
-            self,
-            hidden_states,
-            scale_msa,
-            shift_msa,
-            rotary_emb=rotary_emb,
-            attn_metadata=self_attn_metadata,
-        ):
-            hidden_states = (
-                hidden_states
-                + wan_self_attention_mk_qkv(
-                    self,
-                    hidden_states,
-                    scale_msa,
-                    shift_msa,
-                    rotary_emb,
-                    self_attn_metadata,
-                )
-                * gate_msa
-            ).type_as(hidden_states)
-        else:
-            norm_hidden_states = self.norm1(hidden_states, scale_msa, shift_msa).type_as(
-                hidden_states
-            )
-            hidden_states = (
-                hidden_states
-                + self.attn1(norm_hidden_states, rotary_emb, self_attn_metadata)
-                * gate_msa
-            ).type_as(hidden_states)
-
-        norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
-        hidden_states = hidden_states + self.attn2(
-            norm_hidden_states, encoder_hidden_states, None
-        )
-        norm_hidden_states = self.norm3(hidden_states, c_scale_msa, c_shift_msa).type_as(
-            hidden_states
-        )
-        hidden_states = (
-            hidden_states + self.ffn(norm_hidden_states) * c_gate_msa
-        ).type_as(hidden_states)
-        return hidden_states
-
-    setattr(_mk_qkv_block_forward, _PATCHED_ATTR, True)
-    WanTransformerBlock.forward = _mk_qkv_block_forward
-    _logger.info("Applied TPU patch: %s (fused LN1+QKV+RoPE+D2D).", WAN_MK_QKV_ENV)
