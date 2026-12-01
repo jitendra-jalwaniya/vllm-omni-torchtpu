@@ -36,12 +36,6 @@ logger = init_logger(__name__)
 WAN_MK_FFN_ENV = "VLLM_OMNI_TPU_WAN_MK_FFN"
 _PATCHED = "_tpu_wan_mk_ffn_patched"
 _INSTALLED = "_tpu_wan_mk_ffn_installed"
-# Flags the norm3 wrappers in patches/__init__.py check before wrapping
-# norm3.forward; setting them keeps this stand-in outermost.
-_FOREIGN_NORM3_FLAGS = (
-    "_tpu_wan_fused_norm_adaln_wrapped",
-    "_tpu_wan_norm3_dminor_fenced",
-)
 
 
 class _PendingFfn:
@@ -123,8 +117,6 @@ def _install_ffn(block: Any, *, cfg: Any) -> None:
             return orig_ffn(x)
         return _PendingFfn(_run, x)
 
-    for flag in _FOREIGN_NORM3_FLAGS:
-        setattr(_norm3_forward, flag, True)
     norm3.forward = _norm3_forward
     ffn.forward = _ffn_forward
     setattr(block, _INSTALLED, True)
