@@ -870,8 +870,6 @@ def patch_wan_mk_oproj_xattn() -> None:
     if getattr(current, _BLOCK_PATCHED, False):
         return
 
-    logged_first = False
-
     def _mk_oproj_xattn_block_forward(
         self: Any,
         hidden_states: torch.Tensor,
@@ -947,7 +945,6 @@ def patch_wan_mk_oproj_xattn() -> None:
         )
 
         used_reva2a = False
-        o1_kn: bool | None = None
         if (
             hidden_states.device.type == "tpu"
             and hidden_states.dtype == torch.bfloat16
@@ -1144,17 +1141,6 @@ def patch_wan_mk_oproj_xattn() -> None:
             hidden_states
             + self.attn2(norm_hidden_states, encoder_hidden_states, None)
         ).type_as(hidden_states)
-
-        nonlocal logged_first
-        if not logged_first and hidden_states.shape[1] >= 1024:
-            logged_first = True
-            logger.info(
-                "MK-OPROJ-XATTN first block: shape=%s reva2a=%s (o1_kn=%s, mk_qkv=%s)",
-                tuple(hidden_states.shape),
-                used_reva2a,
-                o1_kn,
-                use_mk_qkv,
-            )
 
         norm_hidden_states = self.norm3(
             hidden_states, c_scale_msa, c_shift_msa
