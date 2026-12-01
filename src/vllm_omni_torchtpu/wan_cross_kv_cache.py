@@ -21,7 +21,7 @@ Across all denoising steps of a Wan2.2 T2V request, ``encoder_hidden_states``
 When ``VLLM_OMNI_TPU_WAN_CACHE_CROSS_ATTN_KV=1`` (default off):
 - On the first step of an expert for a given ``encoder_hidden_states`` tensor,
   ``text_embedder`` and all blocks' ``attn2`` ``(k, v)`` tensors are computed
-  once (using the exact same modules and ``H-W5`` norm patches if active),
+  once (using the exact same modules, including any active ``norm_k`` patch),
   flushed once non-blockingly on TPU, and cached on the transformer instance.
 - Subsequent steps of the same generation reuse the exact cached ``(k, v)``
   tensors while keeping every block graph identical across steps 0..N-1.

@@ -20,7 +20,7 @@ Fuses the full ``WanTransformerBlock`` cross-attention sub-block:
 
 inside ONE ``pallas.jax_op`` boundary while **preserving XLA's native
 ~1,050 TF/s MXU ``dot_general`` GEMMs** for ``cross_q`` and ``to_out2``
-(unlike custom Pallas GEMMs in Track D's ``to_out_res2``/``xattn_chain``).
+(rather than replacing them with custom Pallas GEMMs).
 
 Eliminates:
 - Standalone ``pallas::wan_layernorm`` ``tpu_custom_call`` layout fences when
@@ -64,7 +64,6 @@ _PATCHED = "_tpu_wan_mk_cross_attn_patched"
 _INSTALLED = "_tpu_wan_mk_cross_attn_installed"
 _FOREIGN_NORM2_FLAGS = ("_tpu_wan_fused_norm_adaln_wrapped",)
 _KN_PACKED_2D_ATTR = "_tpu_weight_kn_2d"
-_KN_WRAP_FLAG = "_tpu_wan_kn_linear_wrapped"
 
 
 def wan_mk_cross_attn_enabled() -> bool:
@@ -416,14 +415,13 @@ def _resolve_linear_kn_and_bias(
             return None
         return w, bias, True
 
-    # Trigger lazy (K,N) packing only when Track B2/B3 already wrapped linear.forward
-    # OR when VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN=1 is explicitly enabled.
-    if getattr(linear.forward, _KN_WRAP_FLAG, False) or _pack_kn_requested():
+    # Trigger lazy (K,N) packing only when
+    # VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN=1 is explicitly enabled.
+    if _pack_kn_requested():
         try:
             from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
 
-            replace = bool(getattr(linear.forward, _KN_WRAP_FLAG, False))
-            w_kn = wan_kn_tile_pack.packed_kn_2d(linear, replace=replace)
+            w_kn = wan_kn_tile_pack.packed_kn_2d(linear, replace=False)
             if (
                 isinstance(w_kn, torch.Tensor)
                 and w_kn.shape == (expected_in, expected_out)
@@ -722,20 +720,10 @@ def _install_subblock(block: Any) -> None:
 
 
 def patch_wan_cross_attn_subblock() -> None:
-    """Install opt-in Track E2 single-``jax_op`` cross-attention sub-block."""
+    """Install the opt-in single-``jax_op`` cross-attention sub-block."""
     if not wan_mk_cross_attn_enabled():
         return
     ln2_mode = _resolve_ln2_mode()
-
-    if (
-        env_bool("VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN", False)()
-        or env_bool("VLLM_OMNI_TPU_WAN_MK_TO_OUT_RES2", False)()
-    ):
-        logger.warning(
-            "Skipping %s because Track D cross-attn hook is active.",
-            WAN_MK_CROSS_ATTN_ENV,
-        )
-        return
 
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
         WanTransformerBlock,
