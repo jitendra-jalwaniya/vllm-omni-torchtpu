@@ -97,28 +97,6 @@ def test_wan_hlo_glue_master_flag_and_overrides(
     assert wan_hlo_glue.wan_preexpand_rope_enabled()
 
 
-def test_linear_patch_embed_matches_conv3d_and_updates_weight() -> None:
-    torch.manual_seed(0)
-    conv = nn.Conv3d(16, 64, kernel_size=(1, 2, 2), stride=(1, 2, 2), bias=True).eval()
-    x = torch.randn(1, 16, 3, 10, 12, dtype=torch.float32)
-
-    ref = conv(x)
-    cand = wan_hlo_glue._run_linear_patch_embed(conv, x)
-    assert cand.shape == ref.shape
-    torch.testing.assert_close(cand, ref, rtol=1e-5, atol=1e-5)
-
-    # Weight update invalidates cached flattened weight via _version check.
-    with torch.no_grad():
-        conv.weight.mul_(0.5)
-        conv.bias.add_(0.25)
-    ref2 = conv(x)
-    cand2 = wan_hlo_glue._run_linear_patch_embed(conv, x)
-    torch.testing.assert_close(cand2, ref2, rtol=1e-5, atol=1e-5)
-
-    # CPU tensor stays off fast path in _can_use_linear_patch_embed.
-    assert not wan_hlo_glue._can_use_linear_patch_embed(conv, x)
-
-
 def test_preexpanded_rope_parity_across_rotary_paths() -> None:
     torch.manual_seed(7)
     batch, seq, heads, head_dim = 1, 32, 4, 128

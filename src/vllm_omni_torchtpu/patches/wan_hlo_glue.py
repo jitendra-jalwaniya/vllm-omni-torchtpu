@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Opt-in Wan2.2 DiT HLO glue eliminations and patch_embedding linear rewrite.
+"""Opt-in Wan2.2 DiT HLO glue eliminations.
 
 Enabled via ``VLLM_OMNI_TPU_WAN_HLO_GLUE=1`` (default OFF) or individual flags:
 
@@ -35,7 +35,6 @@ import os
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
@@ -57,7 +56,6 @@ _SP_SHARD_PATCHED = "_tpu_wan_hlo_glue_sp_shard_patched"
 _ROPE_KEY_ATTR = "_tpu_preexpanded_rope_key"
 _ROPE_FIX_META_ATTR = "_tpu_rope_cache_meta"
 _PREBLOCK_FLUSH_HOOKED_ATTR = "_tpu_preblock_flush_hooked"
-_PATCH_WEIGHT_CACHE_ATTR = "_tpu_patch_embed_flat_weight"
 
 
 def _e2_gaps_opt_enabled() -> bool:
@@ -140,10 +138,6 @@ def wan_ring_packed_stats_ar_enabled() -> bool:
     return _env_enabled(WAN_RING_PACKED_STATS_AR_ENV, wan_hlo_glue_enabled())
 
 
-def _weight_version(tensor: torch.Tensor) -> int:
-    return -1 if tensor.is_inference() else int(getattr(tensor, "_version", 0))
-
-
 def _clear_hlo_glue_caches(model: Any, *, preserve_rope: bool = False) -> None:
     if model is None:
         return
@@ -156,76 +150,6 @@ def _clear_hlo_glue_caches(model: Any, *, preserve_rope: bool = False) -> None:
             model._cached_rope_resolution = None
         if getattr(model, "_cached_rope_emb", None) is not None:
             model._cached_rope_emb = None
-    pe = getattr(model, "patch_embedding", None)
-    if pe is not None and hasattr(pe, _PATCH_WEIGHT_CACHE_ATTR):
-        delattr(pe, _PATCH_WEIGHT_CACHE_ATTR)
-
-
-def _get_flattened_conv3d_weight(conv: nn.Conv3d) -> torch.Tensor:
-    weight = conv.weight
-    ver = _weight_version(weight)
-    cached = getattr(conv, _PATCH_WEIGHT_CACHE_ATTR, None)
-    if cached is not None:
-        ref, c_ver, c_dtype, c_dev, w_flat = cached
-        if (
-            ref is weight
-            and c_ver == ver
-            and c_dtype == weight.dtype
-            and c_dev == weight.device
-        ):
-            return w_flat
-    out_c, in_c, kt, kh, kw = weight.shape
-    del kt
-    # Weight layout (C_out, C_in, 1, kh, kw) -> (C_out, kh, kw, C_in) matches
-    # concatenated [x[..., kh::sh, kw::sw] for kh in .. for kw in ..].
-    w_flat = (
-        weight.detach()[:, :, 0, :, :]
-        .permute(0, 2, 3, 1)
-        .reshape(out_c, kh * kw * in_c)
-        .contiguous()
-    )
-    setattr(
-        conv,
-        _PATCH_WEIGHT_CACHE_ATTR,
-        (weight, ver, weight.dtype, weight.device, w_flat),
-    )
-    return w_flat
-
-
-def _can_use_linear_patch_embed(conv: Any, x: torch.Tensor) -> bool:
-    if not isinstance(conv, nn.Conv3d):
-        return False
-    if x.device.type != "tpu" or x.ndim != 5:
-        return False
-    if conv.training or torch.compiler.is_compiling():
-        return False
-    if conv.groups != 1 or conv.padding != (0, 0, 0) or conv.dilation != (1, 1, 1):
-        return False
-    kt, kh, kw = conv.kernel_size
-    if kt != 1 or tuple(conv.stride) != (1, kh, kw):
-        return False
-    if kh <= 0 or kw <= 0 or (kh == 1 and kw == 1):
-        return False
-    if x.shape[1] != conv.in_channels:
-        return False
-    return x.shape[3] % kh == 0 and x.shape[4] % kw == 0
-
-
-def _run_linear_patch_embed(conv: nn.Conv3d, x: torch.Tensor) -> torch.Tensor:
-    """Compute stride-(1, ph, pw) Conv3d patch embedding via F.linear."""
-    _, ph, pw = conv.kernel_size
-    b_sz, in_c, f_dim, h_dim, w_dim = x.shape
-    h_out = h_dim // ph
-    w_out = w_dim // pw
-    slices = [x[:, :, :, kh::ph, kw::pw] for kh in range(ph) for kw in range(pw)]
-    patches = (
-        torch.cat(slices, dim=1)
-        .permute(0, 2, 3, 4, 1)
-        .reshape(b_sz, f_dim * h_out * w_out, ph * pw * in_c)
-    )
-    w_flat = _get_flattened_conv3d_weight(conv)
-    out = F.linear(patches, w_flat, conv.bias)
-    return out.transpose(1, 2).reshape(b_sz, conv.out_channels, f_dim, h_out, w_out)
 
 
 def _is_patch_conv3d(conv: Any) -> bool:
