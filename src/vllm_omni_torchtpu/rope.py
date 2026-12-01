@@ -44,12 +44,8 @@ import torch
 from torch_tpu._internal import pallas
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import (
-    DEFAULT_BLOCK_ROWS,
-    DEFAULT_QKV_BLOCK_ROWS,
     DEFAULT_QKV_STATS_BLOCK_ROWS,
     qk_norm_rope,
-    qk_norm_rope_bhsd,
-    qkv_norm_rope_bhsd,
     qkv_norm_rope_bhsd_with_stats,
 )
 
@@ -58,7 +54,6 @@ WAN_QKNORM_BHSD_ENV = "VLLM_OMNI_TPU_WAN_QKNORM_BHSD"
 WAN_QKV_BHSD_ENV = "VLLM_OMNI_TPU_WAN_QKV_BHSD"
 WAN_QKV_PRECOMPUTE_STATS_ENV = "VLLM_OMNI_TPU_WAN_QKV_PRECOMPUTE_STATS"
 WAN_QKV_STATS_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_QKV_STATS_BLOCK_ROWS"
-WAN_QKNORM_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_QKNORM_BLOCK_ROWS"
 WAN_PRESCALE_QK_ENV = "VLLM_OMNI_TPU_WAN_PRESCALE_QK"
 # Signals ulysses_bhsd / ring_ulysses_bhsd not to double-wrap WanSelfAttention.forward.
 CALLS_ULYSSES_BHSD = True
@@ -83,16 +78,6 @@ def _wan_qkv_precompute_stats_enabled() -> bool:
 
 def _wan_prescale_qk_enabled() -> bool:
     return _env_enabled(WAN_PRESCALE_QK_ENV)
-
-
-def _wan_qknorm_block_rows() -> int:
-    raw = os.environ.get(WAN_QKNORM_BLOCK_ROWS_ENV, "").strip()
-    return int(raw) if raw else DEFAULT_BLOCK_ROWS
-
-
-def _wan_qkv_block_rows() -> int:
-    raw = os.environ.get(WAN_QKNORM_BLOCK_ROWS_ENV, "").strip()
-    return int(raw) if raw else DEFAULT_QKV_BLOCK_ROWS
 
 
 def _wan_qkv_stats_block_rows() -> int:
@@ -264,162 +249,6 @@ def _qk_norm_rope_prescaled_op():
     def fake(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
         shape = (qkv.shape[0], qkv.shape[1] // 3)
         return qkv.new_empty(shape), qkv.new_empty(shape)
-
-    op.register_fake(fake)
-    return op
-
-
-@functools.cache
-def _qk_norm_rope_bhsd_op(
-    block_rows: int = DEFAULT_BLOCK_ROWS, prescaled: bool = False
-):
-    """Builds the torch custom op emitting ``(B, H, S, D)`` directly from Pallas."""
-    suffix = "" if block_rows == DEFAULT_BLOCK_ROWS else f"_br{block_rows}"
-    if prescaled:
-
-        def wan_qk_norm_rope_bhsd_prescaled(
-            qkv: jax.Array,
-            wq: jax.Array,
-            wk: jax.Array,
-            cos: jax.Array,
-            sin: jax.Array,
-            eps: float,
-            head_dim: int,
-            q_scale: float,
-        ) -> tuple[jax.Array, jax.Array]:
-            return qk_norm_rope_bhsd(
-                qkv,
-                wq,
-                wk,
-                cos,
-                sin,
-                eps=eps,
-                head_dim=head_dim,
-                block_rows=block_rows,
-                q_scale=q_scale,
-                k_scale=1.0,
-            )
-
-        op = pallas.jax_op(
-            f"pallas::wan_qk_norm_rope_bhsd{suffix}_prescaled",
-            wan_qk_norm_rope_bhsd_prescaled,
-        )
-
-        def fake_prescaled(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
-            batch, seq, three_dim = qkv.shape
-            num_heads = (three_dim // 3) // head_dim
-            shape = (batch, num_heads, seq, head_dim)
-            return qkv.new_empty(shape), qkv.new_empty(shape)
-
-        op.register_fake(fake_prescaled)
-        return op
-
-    def wan_qk_norm_rope_bhsd(
-        qkv: jax.Array,
-        wq: jax.Array,
-        wk: jax.Array,
-        cos: jax.Array,
-        sin: jax.Array,
-        eps: float,
-        head_dim: int,
-    ) -> tuple[jax.Array, jax.Array]:
-        return qk_norm_rope_bhsd(
-            qkv,
-            wq,
-            wk,
-            cos,
-            sin,
-            eps=eps,
-            head_dim=head_dim,
-            block_rows=block_rows,
-        )
-
-    op = pallas.jax_op(f"pallas::wan_qk_norm_rope_bhsd{suffix}", wan_qk_norm_rope_bhsd)
-
-    def fake(qkv, wq, wk, cos, sin, eps, head_dim):
-        batch, seq, three_dim = qkv.shape
-        num_heads = (three_dim // 3) // head_dim
-        shape = (batch, num_heads, seq, head_dim)
-        return qkv.new_empty(shape), qkv.new_empty(shape)
-
-    op.register_fake(fake)
-    return op
-
-
-@functools.cache
-def _qkv_norm_rope_bhsd_op(
-    block_rows: int = DEFAULT_QKV_BLOCK_ROWS, *, prescaled: bool = False
-):
-    """Builds the torch custom op emitting ``(q, k, v)`` in ``(B, H, S, D)``."""
-    suffix = "" if block_rows == DEFAULT_QKV_BLOCK_ROWS else f"_br{block_rows}"
-    if prescaled:
-
-        def wan_qkv_norm_rope_bhsd_prescaled(
-            qkv: jax.Array,
-            wq: jax.Array,
-            wk: jax.Array,
-            cos: jax.Array,
-            sin: jax.Array,
-            eps: float,
-            head_dim: int,
-            q_scale: float,
-        ) -> tuple[jax.Array, jax.Array, jax.Array]:
-            return qkv_norm_rope_bhsd(
-                qkv,
-                wq,
-                wk,
-                cos,
-                sin,
-                eps=eps,
-                head_dim=head_dim,
-                block_rows=block_rows,
-                q_scale=q_scale,
-                k_scale=1.0,
-            )
-
-        op = pallas.jax_op(
-            f"pallas::wan_qkv_norm_rope_bhsd{suffix}_prescaled",
-            wan_qkv_norm_rope_bhsd_prescaled,
-        )
-
-        def fake_prescaled(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
-            batch, seq, three_dim = qkv.shape
-            num_heads = (three_dim // 3) // head_dim
-            shape = (batch, num_heads, seq, head_dim)
-            return qkv.new_empty(shape), qkv.new_empty(shape), qkv.new_empty(shape)
-
-        op.register_fake(fake_prescaled)
-        return op
-
-    def wan_qkv_norm_rope_bhsd(
-        qkv: jax.Array,
-        wq: jax.Array,
-        wk: jax.Array,
-        cos: jax.Array,
-        sin: jax.Array,
-        eps: float,
-        head_dim: int,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return qkv_norm_rope_bhsd(
-            qkv,
-            wq,
-            wk,
-            cos,
-            sin,
-            eps=eps,
-            head_dim=head_dim,
-            block_rows=block_rows,
-        )
-
-    op = pallas.jax_op(
-        f"pallas::wan_qkv_norm_rope_bhsd{suffix}", wan_qkv_norm_rope_bhsd
-    )
-
-    def fake(qkv, wq, wk, cos, sin, eps, head_dim):
-        batch, seq, three_dim = qkv.shape
-        num_heads = (three_dim // 3) // head_dim
-        shape = (batch, num_heads, seq, head_dim)
-        return qkv.new_empty(shape), qkv.new_empty(shape), qkv.new_empty(shape)
 
     op.register_fake(fake)
     return op
@@ -672,7 +501,6 @@ def wan_self_attention_fused(
     cos_3d = _table_3d(cos, seq, attn.head_dim)
     sin_3d = _table_3d(sin, seq, attn.head_dim)
     heads = (attn.num_heads, attn.head_dim)
-    emit_bhsd = _wan_qknorm_bhsd_enabled()
     prescale = (
         _wan_prescale_qk_enabled()
         and not getattr(getattr(attn, "attn", None), "causal", False)
@@ -703,7 +531,7 @@ def wan_self_attention_fused(
     value_bhsd: torch.Tensor | None = None
     qkv_stats: torch.Tensor | None = None
     use_qkv_stats = (
-        emit_bhsd
+        _wan_qknorm_bhsd_enabled()
         and _wan_qkv_bhsd_enabled()
         and _wan_qkv_precompute_stats_enabled()
         and active_ring_uly_provider is not None
@@ -736,52 +564,6 @@ def wan_self_attention_fused(
                 cos_3d,
                 sin_3d,
                 valid_len_t,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-            )
-    elif emit_bhsd and _wan_qkv_bhsd_enabled():
-        qkv_op = _qkv_norm_rope_bhsd_op(_wan_qkv_block_rows(), prescaled=prescale)
-        if prescale:
-            query, key, value_bhsd = qkv_op(
-                qkv,
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_3d,
-                sin_3d,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-                q_scale,
-            )
-        else:
-            query, key, value_bhsd = qkv_op(
-                qkv,
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_3d,
-                sin_3d,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-            )
-    elif emit_bhsd:
-        bhsd_op = _qk_norm_rope_bhsd_op(_wan_qknorm_block_rows(), prescaled=prescale)
-        if prescale:
-            query, key = bhsd_op(
-                qkv,
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_3d,
-                sin_3d,
-                attn.norm_q.variance_epsilon,
-                attn.head_dim,
-                q_scale,
-            )
-        else:
-            query, key = bhsd_op(
-                qkv,
-                attn.norm_q.weight,
-                attn.norm_k.weight,
-                cos_3d,
-                sin_3d,
                 attn.norm_q.variance_epsilon,
                 attn.head_dim,
             )
@@ -840,13 +622,7 @@ def wan_self_attention_fused(
         )
         return attn.dropout(attn.to_out(out.type_as(query)))
 
-    if emit_bhsd:
-        query = query.transpose(1, 2)
-        key = key.transpose(1, 2)
-    if value_bhsd is not None:
-        value = value_bhsd.transpose(1, 2)
-    else:
-        value = qkv[..., 2 * attn.num_heads * attn.head_dim :].unflatten(2, heads)
+    value = qkv[..., 2 * attn.num_heads * attn.head_dim :].unflatten(2, heads)
     out = attn.attn(query, key, value, attn_metadata)
     out = out.flatten(2, 3).type_as(query)
     return attn.dropout(attn.to_out(out))

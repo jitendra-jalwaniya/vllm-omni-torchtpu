@@ -24,10 +24,7 @@ import pytest
 import torch
 
 from vllm_omni_torchtpu import rope as rope_mod
-from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import (
-    qk_norm_rope,
-    qk_norm_rope_bhsd,
-)
+from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import qk_norm_rope
 
 
 def _on_tpu() -> bool:
@@ -96,88 +93,6 @@ def test_qk_norm_rope_matches_reference(rows: int, heads: int) -> None:
         assert err.mean() < 2e-3, err.mean()
 
 
-@pytest.mark.parametrize(
-    "batch,seq,heads,head_block",
-    [
-        (1, 512, 40, None),
-        (1, 300, 8, None),  # S % 8 == 4 (matches 18,900 % 8 == 4 raggedness)
-        (1, 300, 8, 4),  # head_block < num_heads
-        (2, 16, 2, None),  # B=2, S < block_rows, broadcast (1, S, D) tables
-    ],
-)
-def test_qk_norm_rope_bhsd_is_bit_identical_to_bshd(
-    batch: int, seq: int, heads: int, head_block: int | None
-) -> None:
-    head_dim, eps = 128, 1e-6
-    dim = heads * head_dim
-    interpret = not _on_tpu()
-    kx, kw, kp = jax.random.split(jax.random.PRNGKey(7), 3)
-    qkv = (2.5 * jax.random.normal(kx, (batch, seq, 3 * dim))).astype(jnp.bfloat16)
-    wq, wk = (1 + 0.1 * jax.random.normal(kw, (2, dim))).astype(jnp.bfloat16)
-    pos = jax.random.randint(kp, (seq, 1), 0, 64).astype(jnp.float32)
-    freqs = 1.0 / 10000 ** (jnp.arange(0, head_dim, 2) / head_dim)
-    cos_rep = jnp.repeat(jnp.cos(pos * freqs).astype(jnp.bfloat16), 2, axis=-1)
-    sin_rep = jnp.repeat(jnp.sin(pos * freqs).astype(jnp.bfloat16), 2, axis=-1)
-
-    q_bhsd, k_bhsd = qk_norm_rope_bhsd(
-        qkv,
-        wq,
-        wk,
-        cos_rep[None, :, :],
-        sin_rep[None, :, :],
-        eps=eps,
-        head_dim=head_dim,
-        head_block=head_block,
-        interpret=interpret,
-    )
-    cos_flat = jnp.broadcast_to(cos_rep[None, :, :], (batch, seq, head_dim)).reshape(
-        batch * seq, head_dim
-    )
-    sin_flat = jnp.broadcast_to(sin_rep[None, :, :], (batch, seq, head_dim)).reshape(
-        batch * seq, head_dim
-    )
-    q_bshd, k_bshd = qk_norm_rope(
-        qkv.reshape(batch * seq, 3 * dim),
-        wq,
-        wk,
-        cos_flat,
-        sin_flat,
-        eps=eps,
-        head_dim=head_dim,
-        interpret=interpret,
-    )
-    want_q = np.asarray(
-        q_bshd.reshape(batch, seq, heads, head_dim).transpose(0, 2, 1, 3)
-    )
-    want_k = np.asarray(
-        k_bshd.reshape(batch, seq, heads, head_dim).transpose(0, 2, 1, 3)
-    )
-    assert q_bhsd.shape == (batch, heads, seq, head_dim)
-    assert k_bhsd.shape == (batch, heads, seq, head_dim)
-    if head_block is None:
-        assert np.array_equal(
-            np.asarray(q_bhsd).view(np.uint16), want_q.view(np.uint16)
-        )
-        assert np.array_equal(
-            np.asarray(k_bhsd).view(np.uint16), want_k.view(np.uint16)
-        )
-    else:
-        # On XLA:CPU interpret mode, dynamic_slice (head_block < heads) can
-        # alter LLVM FMA contraction by 1 bf16 ULP (~1e-3) at near-zero outputs.
-        np.testing.assert_allclose(
-            np.asarray(q_bhsd, np.float32),
-            np.asarray(want_q, np.float32),
-            rtol=1e-2,
-            atol=2e-3,
-        )
-        np.testing.assert_allclose(
-            np.asarray(k_bhsd, np.float32),
-            np.asarray(want_k, np.float32),
-            rtol=1e-2,
-            atol=2e-3,
-        )
-
-
 def test_wan_self_attention_fused_bhsd_switch_and_ulysses_handoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -194,29 +109,7 @@ def test_wan_self_attention_fused_bhsd_switch_and_ulysses_handoff(
         seen["c_shape"] = tuple(c.shape)
         return qkv[:, :dim].clone(), qkv[:, dim : 2 * dim].clone()
 
-    def fake_bhsd_op(qkv, wq, wk, c, s, eps, hd):
-        seen["op"] = "bhsd"
-        seen["c_shape"] = tuple(c.shape)
-        q = (
-            qkv[:, :, :dim]
-            .reshape(batch, seq, heads, head_dim)
-            .transpose(1, 2)
-            .contiguous()
-        )
-        k = (
-            qkv[:, :, dim : 2 * dim]
-            .reshape(batch, seq, heads, head_dim)
-            .transpose(1, 2)
-            .contiguous()
-        )
-        return q, k
-
     monkeypatch.setattr(rope_mod, "_qk_norm_rope_op", lambda: fake_bshd_op)
-    monkeypatch.setattr(
-        rope_mod,
-        "_qk_norm_rope_bhsd_op",
-        lambda _br=256, prescaled=False: fake_bhsd_op,
-    )
 
     def run_attn(q, k, v, meta):
         seen["attn_q_shape"] = tuple(q.shape)
@@ -251,17 +144,16 @@ def test_wan_self_attention_fused_bhsd_switch_and_ulysses_handoff(
     assert seen["op"] == "bshd"
     assert seen["attn_q_shape"] == (batch, seq, heads, head_dim)
 
-    # Switch on without ulysses_bhsd: BHSD op, transposed back for attn.attn
+    # Switch on without stats: safely uses BSHD op for attn.attn
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_QKNORM_BHSD", "1")
     out_on = rope_mod.wan_self_attention_fused(
         attn, torch.zeros(batch, seq, dim, dtype=torch.bfloat16), (cos, sin)
     )
-    assert seen["op"] == "bhsd"
-    assert seen["c_shape"] == (1, seq, head_dim)
+    assert seen["op"] == "bshd"
     assert seen["attn_q_shape"] == (batch, seq, heads, head_dim)
     assert torch.equal(out_off, out_on)
 
-    # Switch on WITH ulysses_bhsd: passes (B, H, S, D) directly without transpose
+    # ulysses_bhsd active: accepts (B, S, H, D) directly without error
     from vllm_omni_torchtpu.patches import ulysses as ulysses_patches
 
     monkeypatch.setattr(
@@ -274,7 +166,7 @@ def test_wan_self_attention_fused_bhsd_switch_and_ulysses_handoff(
     def fake_ulysses_attn(q, k, qkv_in, a, meta=None, **kwargs):
         seen["ulysses_q_shape"] = tuple(q.shape)
         seen["ulysses_kwargs"] = kwargs
-        return q.transpose(1, 2).reshape(batch, seq, dim)
+        return q.reshape(batch, seq, dim)
 
     monkeypatch.setattr(
         ulysses_patches, "ulysses_flash_attention", fake_ulysses_attn, raising=False
@@ -282,7 +174,7 @@ def test_wan_self_attention_fused_bhsd_switch_and_ulysses_handoff(
     out_uly = rope_mod.wan_self_attention_fused(
         attn, torch.zeros(batch, seq, dim, dtype=torch.bfloat16), (cos, sin)
     )
-    assert seen["ulysses_q_shape"] == (batch, heads, seq, head_dim)
+    assert seen["ulysses_q_shape"] == (batch, seq, heads, head_dim)
     assert seen["ulysses_kwargs"] == {"qk_prescaled": False}
     assert out_uly.shape == (batch, seq, dim)
     assert rope_mod.CALLS_ULYSSES_BHSD is True
@@ -328,35 +220,9 @@ def test_qk_norm_rope_prescale_single_bf16_rounding_and_untouched_k(
         k_scale=1.0,
         interpret=interpret,
     )
-    q_bhsd_ps, k_bhsd_ps = qk_norm_rope_bhsd(
-        qkv,
-        wq,
-        wk,
-        cos_rep[None, :, :],
-        sin_rep[None, :, :],
-        eps=eps,
-        head_dim=head_dim,
-        q_scale=q_scale,
-        k_scale=1.0,
-        interpret=interpret,
-    )
-
-    # K must stay 0-ULP bit-identical to un-prescaled K in both layouts.
+    # K must stay 0-ULP bit-identical to un-prescaled K.
     assert np.array_equal(
         np.asarray(k_ps).view(np.uint16), np.asarray(k_base).view(np.uint16)
-    )
-    assert np.array_equal(
-        np.asarray(k_bhsd_ps).view(np.uint16),
-        np.asarray(k_base.reshape(1, rows, heads, head_dim).transpose(0, 2, 1, 3)).view(
-            np.uint16
-        ),
-    )
-    # Prescaled Q in BHSD must be 0-ULP bit-identical to prescaled Q in BSHD.
-    assert np.array_equal(
-        np.asarray(q_bhsd_ps).view(np.uint16),
-        np.asarray(q_ps.reshape(1, rows, heads, head_dim).transpose(0, 2, 1, 3)).view(
-            np.uint16
-        ),
     )
 
     # Check single-BF16-rounding accuracy against float64 reference.
@@ -385,15 +251,11 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
         seen_scales.append(q_scale)
         return qkv[:, :dim].clone(), qkv[:, dim : 2 * dim].clone()
 
-    def fake_bhsd_ps(qkv, wq, wk, c, s, eps, hd, q_scale):
+    def fake_stats_ps(qkv, wq, wk, c, s, vlen_t, eps, hd, q_scale):
         seen_scales.append(q_scale)
-        q = qkv[:, :, :dim].reshape(batch, seq, heads, head_dim).transpose(1, 2)
-        k = (
-            qkv[:, :, dim : 2 * dim]
-            .reshape(batch, seq, heads, head_dim)
-            .transpose(1, 2)
-        )
-        return q.contiguous(), k.contiguous()
+        z = torch.zeros(batch, heads, seq, head_dim, dtype=qkv.dtype)
+        st = torch.ones(batch, heads, 2 * head_dim, dtype=torch.float32)
+        return z, z.clone(), z.clone(), st
 
     def fake_bshd_nops(qkv, wq, wk, c, s, eps, hd):
         seen_scales.append(1.0)
@@ -403,8 +265,8 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
     monkeypatch.setattr(rope_mod, "_qk_norm_rope_prescaled_op", lambda: fake_bshd_ps)
     monkeypatch.setattr(
         rope_mod,
-        "_qk_norm_rope_bhsd_op",
-        lambda _br=256, prescaled=False: fake_bhsd_ps if prescaled else None,
+        "_qkv_norm_rope_bhsd_stats_op",
+        lambda _br=384, prescaled=False: fake_stats_ps if prescaled else None,
     )
 
     class _FakeAttnLayer:
@@ -447,11 +309,10 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
     assert getattr(attn2_layer, "_tpu_qk_prescaled", False) is False
     assert getattr(attn2_layer.attention, "_tpu_qk_prescaled", False) is False
 
-    # Also test BHSD + PRESCALE + ulysses_flash_attention forwarding
+    # Also test ulysses_flash_attention forwarding with PRESCALE (BSHD)
     from vllm_omni_torchtpu.patches import ulysses as ulysses_patches
 
     seen_uly: dict[str, object] = {}
-    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_QKNORM_BHSD", "1")
     monkeypatch.setattr(
         ulysses_patches,
         "can_use_ulysses_bhsd",
@@ -463,23 +324,26 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
         "ulysses_flash_attention",
         lambda q, k, qkv_in, a, meta=None, **kw: (
             seen_uly.update({"q_shape": tuple(q.shape), "kw": kw})
-            or q.transpose(1, 2).reshape(batch, seq, dim)
+            or q.reshape(batch, seq, dim)
         ),
         raising=False,
     )
     rope_mod.wan_self_attention_fused(
         attn1, torch.zeros(batch, seq, dim, dtype=torch.bfloat16), (cos, sin)
     )
-    assert seen_uly["q_shape"] == (batch, heads, seq, head_dim)
+    assert seen_uly["q_shape"] == (batch, seq, heads, head_dim)
     assert seen_uly["kw"] == {"qk_prescaled": True}
     assert rope_mod.CALLS_RING_ULYSSES_BHSD is True
 
-    # Also test fused 2D ring_ulysses_flash_attention provider hook
+    # Also test fused 2D ring_ulysses_flash_attention provider hook with stats
     import sys
 
     import vllm_omni_torchtpu
 
     seen_ring_uly: dict[str, object] = {}
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_QKNORM_BHSD", "1")
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_QKV_BHSD", "1")
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_QKV_PRECOMPUTE_STATS", "1")
     monkeypatch.setattr(
         ulysses_patches,
         "can_use_ulysses_bhsd",
@@ -503,7 +367,7 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
         attn1, torch.zeros(batch, seq, dim, dtype=torch.bfloat16), (cos, sin)
     )
     assert seen_ring_uly["q_shape"] == (batch, heads, seq, head_dim)
-    assert seen_ring_uly["kw"] == {"qk_prescaled": True}
+    assert seen_ring_uly["kw"]["qk_prescaled"] is True
     monkeypatch.delitem(
         sys.modules, "vllm_omni_torchtpu.ring_ulysses_bhsd", raising=False
     )
@@ -541,84 +405,6 @@ def test_wan_self_attention_fused_prescale_handoff_and_cross_attn_isolation(
     assert attn1_layer._tpu_qk_prescaled is False
 
 
-def test_qkv_norm_rope_bhsd_matches_qk_and_v_zero_ulp(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """qkv_norm_rope_bhsd is 0-ULP identical to qk_norm_rope_bhsd + V transpose."""
-    import jax.numpy as jnp
-
-    from vllm_omni_torchtpu import rope as rope_mod
-    from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import (
-        _cap_qkv_block_rows,
-        qk_norm_rope_bhsd,
-        qkv_norm_rope_bhsd,
-    )
-
-    monkeypatch.delenv(rope_mod.WAN_QKV_BHSD_ENV, raising=False)
-    assert not rope_mod._wan_qkv_bhsd_enabled()
-
-    # VMEM and seq_len capping safety checks (e.g., dummy_run seq=256 and v6e 32 MiB).
-    assert (
-        _cap_qkv_block_rows(
-            384, seq_len=256, dim=5120, itemsize=2, vmem_limit_bytes=64 * 1024 * 1024
-        )
-        == 256
-    )
-    assert (
-        _cap_qkv_block_rows(
-            384, seq_len=18944, dim=5120, itemsize=2, vmem_limit_bytes=64 * 1024 * 1024
-        )
-        == 384
-    )
-    assert (
-        _cap_qkv_block_rows(
-            384, seq_len=18944, dim=5120, itemsize=2, vmem_limit_bytes=32 * 1024 * 1024
-        )
-        <= 256
-    )
-
-    rng = np.random.default_rng(2026)
-    batch, seq, heads, head_dim = 1, 16, 2, 128
-    dim = heads * head_dim
-    qkv = jnp.asarray(rng.normal(0.0, 0.5, (batch, seq, 3 * dim)), dtype=jnp.bfloat16)
-    wq = jnp.asarray(rng.normal(1.0, 0.1, (dim,)), dtype=jnp.bfloat16)
-    wk = jnp.asarray(rng.normal(1.0, 0.1, (dim,)), dtype=jnp.bfloat16)
-    cos = jnp.asarray(rng.normal(0.0, 1.0, (1, seq, head_dim)), dtype=jnp.bfloat16)
-    sin = jnp.asarray(rng.normal(0.0, 1.0, (1, seq, head_dim)), dtype=jnp.bfloat16)
-    q_scale = (head_dim**-0.5) * rope_mod.LOG2_E
-
-    q_ref, k_ref = qk_norm_rope_bhsd(
-        qkv,
-        wq,
-        wk,
-        cos,
-        sin,
-        eps=1e-6,
-        head_dim=head_dim,
-        block_rows=8,
-        q_scale=q_scale,
-        interpret=True,
-    )
-    v_ref = (
-        qkv[:, :, 2 * dim :].reshape(batch, seq, heads, head_dim).transpose(0, 2, 1, 3)
-    )
-    q_got, k_got, v_got = qkv_norm_rope_bhsd(
-        qkv,
-        wq,
-        wk,
-        cos,
-        sin,
-        eps=1e-6,
-        head_dim=head_dim,
-        block_rows=8,
-        q_scale=q_scale,
-        interpret=True,
-    )
-    np.testing.assert_array_equal(np.asarray(q_got), np.asarray(q_ref))
-    np.testing.assert_array_equal(np.asarray(k_got), np.asarray(k_ref))
-    np.testing.assert_array_equal(np.asarray(v_got), np.asarray(v_ref))
-
-
 @pytest.mark.parametrize(
     ("seq_len", "valid_len", "head_block", "prescale"),
     [
@@ -639,7 +425,7 @@ def test_qkv_norm_rope_bhsd_with_stats_parity_and_nan_pad_mask(
 
     from vllm_omni_torchtpu import rope as rope_mod
     from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import (
-        qkv_norm_rope_bhsd,
+        qk_norm_rope,
         qkv_norm_rope_bhsd_with_stats,
     )
 
@@ -675,18 +461,26 @@ def test_qkv_norm_rope_bhsd_with_stats_parity_and_nan_pad_mask(
     )
     assert "partition_id" not in str(lowered.compiler_ir())
 
-    q_ref, k_ref, v_ref = qkv_norm_rope_bhsd(
-        qkv,
+    valid_mask = (jnp.arange(seq_len) < valid_len)[None, :, None]
+    qkv_clean = jnp.where(valid_mask, qkv, jnp.bfloat16(0.0))
+    q_bshd, k_bshd = qk_norm_rope(
+        qkv_clean[0],
         wq,
         wk,
-        cos,
-        sin,
+        cos[0],
+        sin[0],
         eps=1e-6,
         head_dim=head_dim,
         block_rows=8,
-        head_block=head_block,
         q_scale=q_scale,
         interpret=True,
+    )
+    q_ref = q_bshd.reshape(batch, seq_len, heads, head_dim).transpose(0, 2, 1, 3)
+    k_ref = k_bshd.reshape(batch, seq_len, heads, head_dim).transpose(0, 2, 1, 3)
+    v_ref = (
+        qkv_clean[:, :, 2 * dim :]
+        .reshape(batch, seq_len, heads, head_dim)
+        .transpose(0, 2, 1, 3)
     )
     q_got, k_got, v_got, stats = qkv_norm_rope_bhsd_with_stats(
         qkv,
@@ -836,11 +630,11 @@ def test_wan_qkv_precompute_stats_handoff_and_valid_local_len(
 
         return _run
 
-    def _fake_qkv_op(block_rows: int = 384, *, prescaled: bool = False):
+    def _fake_bshd_ps_op():
         def _run(qkv_in, wq, wk, c, s, eps, hd, q_sc=1.0):
             seen_qkv_calls.append(float(q_sc))
-            z = torch.zeros(batch, heads, seq, hd, dtype=qkv_in.dtype)
-            return z, z.clone(), z.clone()
+            z = torch.zeros(batch * seq, dim, dtype=qkv_in.dtype)
+            return z, z.clone()
 
         return _run
 
@@ -880,7 +674,7 @@ def test_wan_qkv_precompute_stats_handoff_and_valid_local_len(
         raising=False,
     )
     monkeypatch.setattr(rope_mod, "_qkv_norm_rope_bhsd_stats_op", _fake_stats_op)
-    monkeypatch.setattr(rope_mod, "_qkv_norm_rope_bhsd_op", _fake_qkv_op)
+    monkeypatch.setattr(rope_mod, "_qk_norm_rope_prescaled_op", _fake_bshd_ps_op)
     monkeypatch.setitem(
         sys.modules, "vllm_omni_torchtpu.ring_ulysses_bhsd", fake_ring_uly_mod
     )
@@ -895,13 +689,13 @@ def test_wan_qkv_precompute_stats_handoff_and_valid_local_len(
     sin = torch.zeros(1, seq, 1, head_dim // 2, dtype=torch.float32)
     hs = torch.zeros(batch, seq, dim, dtype=torch.bfloat16)
 
-    # Default OFF -> calls _qkv_norm_rope_bhsd_op, no precomputed_stats.
+    # Default OFF -> falls back to BSHD op, no value_bhsd or precomputed_stats.
     rope_mod.wan_self_attention_fused(attn_u1, hs, (cos, sin))
     assert len(seen_qkv_calls) == 1
     assert len(seen_stats_calls) == 0
     assert seen_ring_kw == {
         "qk_prescaled": True,
-        "has_value": True,
+        "has_value": False,
         "stats_shape": None,
     }
 
