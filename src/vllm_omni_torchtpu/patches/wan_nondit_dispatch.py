@@ -504,45 +504,6 @@ def _patch_vae_dispatch_opt() -> bool:
             vae_cls._tpu_orig_apply = orig_apply
             vae_cls._apply = _clearing_apply
 
-    try:
-        import torch.distributed as dist
-
-        from vllm_omni_torchtpu.patches import wan_vae as wan_vae_mod
-
-        orig_can_ppermute = wan_vae_mod._can_use_ppermute_mesh
-        if not getattr(orig_can_ppermute, _PATCHED_ATTR, False):
-
-            @functools.cache
-            def _is_world_ranks_cached(
-                group_id: int, group: Any, world_size: int
-            ) -> bool:
-                del group_id
-                if not dist.is_initialized() or dist.get_world_size() != world_size:
-                    return False
-                try:
-                    ranks = dist.get_process_group_ranks(group)
-                    return ranks == list(range(world_size))
-                except Exception:
-                    return group is dist.group.WORLD
-
-            def _cached_can_use_ppermute_mesh(
-                x: torch.Tensor, group: Any, halo_size: int, world_size: int
-            ) -> bool:
-                if (
-                    x.device.type != "tpu"
-                    or world_size <= 1
-                    or halo_size <= 0
-                    or x.ndim not in (4, 5)
-                ):
-                    return False
-                return _is_world_ranks_cached(id(group), group, world_size)
-
-            setattr(_cached_can_use_ppermute_mesh, _PATCHED_ATTR, True)
-            wan_vae_mod._tpu_orig_can_use_ppermute_mesh = orig_can_ppermute  # type: ignore[attr-defined]
-            wan_vae_mod._can_use_ppermute_mesh = _cached_can_use_ppermute_mesh
-    except ImportError:
-        pass
-
     dec_cls = getattr(akw, "WanDecoder3d", None)
     if dec_cls is not None and not getattr(dec_cls.forward, _PATCHED_ATTR, False):
         orig_dec_forward = dec_cls.forward
