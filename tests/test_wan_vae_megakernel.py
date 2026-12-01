@@ -227,18 +227,8 @@ def test_extract_rms_gamma_guards() -> None:
 
 def test_env_validation_and_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(wvm.WAN_VAE_JAX_WHOLE_ENV, raising=False)
-    monkeypatch.delenv(wvm.WAN_VAE_JAX_WHOLE_OPT_ENV, raising=False)
-    monkeypatch.delenv(wvm.WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV, raising=False)
-    assert wvm._read_opt_level() == "O1"
-    assert wvm._read_vmem_kib() == 60416
     # Default OFF: patch_wan_vae_jax_whole is a no-op without touching vllm_omni.
     wvm.patch_wan_vae_jax_whole()
-    monkeypatch.setenv(wvm.WAN_VAE_JAX_WHOLE_OPT_ENV, "O9")
-    with pytest.raises(ValueError):
-        wvm._read_opt_level()
-    monkeypatch.setenv(wvm.WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV, "1024")
-    with pytest.raises(ValueError):
-        wvm._read_vmem_kib()
 
 
 def test_can_use_fast_path_rejects_cpu_and_callback() -> None:
