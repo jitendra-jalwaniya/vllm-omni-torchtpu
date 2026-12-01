@@ -241,7 +241,6 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
         sub_q=cfg_kwargs["sub_q"],
         fast_barrier=True,
         db_q_out=True,
-        rev_d2d_safe_barrier=True,
     )
     ip = pltpu.InterpretParams(detect_races=False)
 
@@ -301,71 +300,6 @@ def test_v4_branch0_race_free_vs_f64():
     diff_f64 = np.abs(f64 - np.asarray(cand_head, np.float32))
     assert float(diff_f64.mean()) < 5e-4
     assert float(diff_f64.max()) < 2e-2
-
-
-def test_v4_rev_d2d_two_consecutive_calls_race_free():
-    # Verifies standalone REV_D2D=1 (+ 2-phase uly barrier) and REV_D2D_T=1
-    # over two consecutive kernel calls with race detector ON.
-    q, k, v = _make_qkv(heads=2, seed=29)
-    ip = pltpu.InterpretParams(detect_races=True)
-
-    def _ref_a2a(qi, ki, vi):
-        out_ring = ring_flash_attention_uly_split_bhsd(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            use_megakernel=False,
-            interpret=True,
-        )[0]
-        out_u = lax.all_to_all(
-            out_ring.reshape(ULY, 1, D, S_LOCAL),
-            "uly",
-            split_axis=0,
-            concat_axis=0,
-            tiled=True,
-        )
-        return out_u.reshape(1, 1, 1, 2, D, S_LOCAL)
-
-    def _two_calls(qi, ki, vi):
-        out1 = ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            rev_d2d=True,
-            interpret=ip,
-        )
-        out2 = ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            rev_d2d=True,
-            interpret=ip,
-        )
-        return (out1 + out2)[None, None] * 0.5
-
-    ref = _run_3d(_ref_a2a, q, k, v)
-    cand = _run_3d(_two_calls, q, k, v)
-    diff = np.abs(np.asarray(ref, np.float32) - np.asarray(cand, np.float32))
-    assert float(diff.mean()) < 2e-4
-    assert float(diff.max()) < 1e-2
 
 
 def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
@@ -430,7 +364,6 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     # Verify default-OFF and the dispatch hooks in ring_ulysses_bhsd + ring_attention.
     assert attn_v4_enabled() is False
     monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4", "1")
-    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_REV_D2D", "1")
     assert attn_v4_enabled() is True
 
     # Ensure op_name includes _v4 and _qx so jax_op cache keys never collide.
@@ -453,8 +386,8 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     assert "_v4" in str(getattr(op_v4_qx, "name", op_v4_qx)) or callable(op_v4_qx)
 
     # Verify dispatch through ring_flash_attention_uly_split_bhsd when ATTN_V4=1
-    # forces rev_d2d=False (keeping (B, U*H_u, D, S_local) for the o-proj kernel) and
-    # consumes precomputed_stats_already_uly_exchanged=True cleanly.
+    # keeps (B, U*H_u, D, S_local) for the o-proj kernel and consumes
+    # precomputed_stats_already_uly_exchanged=True cleanly.
     ip_fast = pltpu.InterpretParams(detect_races=False)
     ref = _baseline_3d(qkv_sc, k, v, qk_prescaled=True)
     dispatched = _run_3d(

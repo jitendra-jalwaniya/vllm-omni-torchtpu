@@ -74,9 +74,6 @@ ATTN_V4_ROLL_INNER_ENV = "VLLM_OMNI_TPU_ATTN_V4_ROLL_INNER"
 ATTN_V4_SUB_Q_ENV = "VLLM_OMNI_TPU_ATTN_V4_SUB_Q"
 ATTN_V4_PERSISTENT_ENV = "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT"
 ATTN_V4_FAST_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_V4_FAST_BARRIER"
-ATTN_V4_REV_D2D_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D"
-ATTN_V4_REV_D2D_T_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_T"
-ATTN_V4_REV_D2D_SAFE_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_SAFE_BARRIER"
 ATTN_V4_DB_Q_OUT_ENV = "VLLM_OMNI_TPU_ATTN_V4_DB_Q_OUT"
 ATTN_V4_BLOCK_KV_ENV = "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV"
 
@@ -130,18 +127,11 @@ def _ring_barrier(
     ring_axis: str,
     peer: Any,
     bsem: Any = None,
-    *,
-    uly_axis: str | None = None,
-    uly_peer: Any = None,
 ) -> None:
-    """Barrier across ring=2 peers (and optional uly=2 peer) before/after DMA."""
+    """Barrier across ring=2 peers before/after DMA."""
     barrier = pltpu.get_barrier_semaphore()
     pl.semaphore_signal(barrier, device_id={ring_axis: peer})
-    if uly_axis is not None and uly_peer is not None:
-        pl.semaphore_signal(barrier, device_id={uly_axis: uly_peer})
-        pl.semaphore_wait(barrier, 2)
-    else:
-        pl.semaphore_wait(barrier)
+    pl.semaphore_wait(barrier)
     if bsem is not None:
         pl.semaphore_signal(bsem, device_id={ring_axis: peer})
         pl.semaphore_wait(bsem)
@@ -160,14 +150,6 @@ def attn_v4_enabled() -> bool:
     return _env_flag(ATTN_V4_ENV, False)
 
 
-def attn_v4_rev_d2d_enabled() -> bool:
-    return _env_flag(ATTN_V4_REV_D2D_ENV, False)
-
-
-def attn_v4_rev_d2d_t_enabled() -> bool:
-    return attn_v4_rev_d2d_enabled() and _env_flag(ATTN_V4_REV_D2D_T_ENV, False)
-
-
 @dataclass(frozen=True)
 class _V4KernelConfig:
     inline_tail: bool
@@ -175,7 +157,6 @@ class _V4KernelConfig:
     sub_q: int
     fast_barrier: bool
     db_q_out: bool
-    rev_d2d_safe_barrier: bool
 
 
 def _env_int(name: str, default: int) -> int:
@@ -232,7 +213,6 @@ def _resolve_v4_config(
     sub_q: int | None = None,
     fast_barrier: bool | None = None,
     db_q_out: bool | None = None,
-    rev_d2d_safe_barrier: bool | None = None,
 ) -> _V4KernelConfig:
     req_sub_q = _env_int(ATTN_V4_SUB_Q_ENV, 0) if sub_q is None else int(sub_q)
     return _V4KernelConfig(
@@ -256,11 +236,6 @@ def _resolve_v4_config(
             _env_flag(ATTN_V4_DB_Q_OUT_ENV, True)
             if db_q_out is None
             else bool(db_q_out)
-        ),
-        rev_d2d_safe_barrier=(
-            _env_flag(ATTN_V4_REV_D2D_SAFE_BARRIER_ENV, True)
-            if rev_d2d_safe_barrier is None
-            else bool(rev_d2d_safe_barrier)
         ),
     )
 
@@ -547,9 +522,6 @@ def persistent_ring_flash_attention_uly_split_v4(
     tail_lens: tuple[int, ...],
     score_scale: float,
     ring_axis: str = "ring",
-    uly_axis: str | None = None,
-    rev_d2d: bool = False,
-    rev_d2d_t: bool = False,
     out_dtype: Any | None = None,
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
@@ -578,8 +550,6 @@ def persistent_ring_flash_attention_uly_split_v4(
     cfg = _resolve_v4_config() if v4_config is None else v4_config
     num_sq, eff_sq = _q_subtile_config(bq, cfg.sub_q)
 
-    eff_rev_d2d = bool(rev_d2d) and (uly_axis is not None) and (uly_size == 2)
-    eff_rev_d2d_t = eff_rev_d2d and bool(rev_d2d_t)
     eff_out_dtype = q3.dtype if out_dtype is None else out_dtype
 
     mk_2d = _normalize_mk_for_kernel(mk, num_q_heads=num_q_heads, uly_size=uly_size)
@@ -621,13 +591,10 @@ def persistent_ring_flash_attention_uly_split_v4(
     total_q_tiles = num_kv_heads * tiles_per_kvh
     use_2d = num_sq == 1
 
-    eff_skip_override = (
-        False if (eff_rev_d2d and cfg.rev_d2d_safe_barrier) else skip_device_barrier
-    )
     _, eff_disable_bc, eff_skip_barrier, _ = _resolve_compiler_flags(
         uniform_fixed_m=True,
         disable_bounds_checks=disable_bounds_checks,
-        skip_device_barrier=eff_skip_override,
+        skip_device_barrier=skip_device_barrier,
         cost_estimate=False,
     )
 
@@ -658,11 +625,6 @@ def persistent_ring_flash_attention_uly_split_v4(
             idx += 2
         else:
             kt_rem_hbm = vt_rem_hbm = None
-        if eff_rev_d2d:
-            out_d2d_hbm = refs[idx]
-            idx += 1
-        else:
-            out_d2d_hbm = None
 
         q_vmem = refs[idx]
         o_sc = refs[idx + 1]
@@ -699,32 +661,15 @@ def persistent_ring_flash_attention_uly_split_v4(
             idx += 4
         else:
             send_kt_sem = recv_kt_sem = send_vt_sem = recv_vt_sem = None
-        if eff_rev_d2d:
-            out_send_sem, out_recv_sem = refs[idx], refs[idx + 1]
-            uly_bsem = refs[idx + 2]
-            idx += 3
-        else:
-            out_send_sem = out_recv_sem = uly_bsem = None
 
         my_ring = lax.axis_index(ring_axis)
         ring_partner = lax.rem(my_ring + 1, 2)
-        my_uly = lax.axis_index(uly_axis) if eff_rev_d2d else None
-        uly_partner = lax.rem(my_uly + 1, 2) if eff_rev_d2d else None
 
         _ring_barrier(
             ring_axis,
             ring_partner,
             None if cfg.fast_barrier else bsem.at[0],
-            uly_axis=uly_axis if eff_rev_d2d else None,
-            uly_peer=uly_partner if eff_rev_d2d else None,
         )
-        if eff_rev_d2d and cfg.rev_d2d_safe_barrier and uly_bsem is not None:
-            pl.semaphore_signal(
-                uly_bsem.at[0],
-                1,
-                device_id={ring_axis: my_ring, uly_axis: uly_partner},
-            )
-            pl.semaphore_wait(uly_bsem.at[0], 1)
 
         # Launch remote K/V chunk transfers across ring before compute begins so
         # ICI overlaps behind hop 0 compute of each chunk.
@@ -789,21 +734,6 @@ def persistent_ring_flash_attention_uly_split_v4(
             )
             kt_copy.start()
             vt_copy.start()
-
-        out_d2d_copies: list[Any] = []
-        if eff_rev_d2d:
-            assert out_d2d_hbm is not None
-            half_uh = total_q_heads // 2
-            d2d_ds = pl.ds((1 - my_uly) * half_uh, half_uh)
-            out_d2d_copies.append(
-                pltpu.make_async_remote_copy(
-                    out_hbm.at[d2d_ds],
-                    out_d2d_hbm,
-                    out_send_sem.at[0],
-                    out_recv_sem.at[0],
-                    device_id={ring_axis: my_ring, uly_axis: uly_partner},
-                )
-            )
 
         def _wait_remote_uk(step_cur: Any, uk_w: int) -> None:
             for ci, (lo, _hi) in enumerate(head_chunks):
@@ -1199,12 +1129,6 @@ def persistent_ring_flash_attention_uly_split_v4(
             kt_copy.wait_send()
             vt_copy.wait_send()
 
-        if eff_rev_d2d:
-            assert out_d2d_copies
-            out_d2d_copies[0].start()
-            out_d2d_copies[0].wait_recv()
-            out_d2d_copies[0].wait_send()
-
     # Build BlockSpecs, out_shapes, and scratch allocations.
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     in_specs = [
@@ -1233,12 +1157,6 @@ def persistent_ring_flash_attention_uly_split_v4(
             ]
         )
         out_specs.extend([hbm_spec, hbm_spec])
-    if eff_rev_d2d:
-        half_uh = total_q_heads // 2
-        out_shapes.append(
-            jax.ShapeDtypeStruct((half_uh, head_dim_v, s_local), eff_out_dtype)
-        )
-        out_specs.append(hbm_spec)
 
     n_slots = 2 if cfg.db_q_out else 1
     o_sc_shape = (head_dim_v, bq) if use_2d else (num_sq, head_dim_v, eff_sq)
@@ -1295,14 +1213,6 @@ def persistent_ring_flash_attention_uly_split_v4(
                 pltpu.SemaphoreType.DMA((1,)),  # recv_vt_sem
             ]
         )
-    if eff_rev_d2d:
-        scratch_shapes.extend(
-            [
-                pltpu.SemaphoreType.DMA((1,)),  # out_send_sem
-                pltpu.SemaphoreType.DMA((1,)),  # out_recv_sem
-                pltpu.SemaphoreType.REGULAR((2,)),  # uly_bsem
-            ]
-        )
 
     compiler_params_kwargs: dict[str, Any] = {
         "flags": {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
@@ -1327,36 +1237,7 @@ def persistent_ring_flash_attention_uly_split_v4(
 
     outs = pl.pallas_call(_kern, **pallas_kwargs)(*call_args)
     out_ring = outs[0]
-    if not eff_rev_d2d:
-        return out_ring[None]
-
-    half_uh = total_q_heads // 2
-    out_d2d = outs[-1]
-    assert uly_axis is not None
-    rev_my_uly = lax.axis_index(uly_axis)
-
-    def _reassemble(u_idx: Any) -> jax.Array:
-        local_half = lax.cond(
-            u_idx == 0,
-            lambda _: out_ring[:half_uh],
-            lambda _: out_ring[half_uh:],
-            None,
-        )
-        stacked = lax.cond(
-            u_idx == 0,
-            lambda _: jnp.concatenate([local_half, out_d2d], axis=0),
-            lambda _: jnp.concatenate([out_d2d, local_half], axis=0),
-            None,
-        )
-        if eff_rev_d2d_t:
-            return (
-                stacked.reshape(2, half_uh, head_dim_v, s_local)
-                .transpose(0, 1, 3, 2)
-                .reshape(total_q_heads, s_local, head_dim_v)
-            )
-        return stacked
-
-    return _reassemble(rev_my_uly)[None]
+    return out_ring[None]
 
 
 def ring_flash_attention_uly_split_v4(
@@ -1380,7 +1261,6 @@ def ring_flash_attention_uly_split_v4(
     precomputed_stats: jax.Array | None = None,
     precomputed_stats_already_uly_exchanged: bool = False,
     fuse_final_norm: bool | None = None,
-    rev_d2d: bool | None = None,
     interpret: Any = False,
     v4_config: _V4KernelConfig | None = None,
 ) -> jax.Array:
@@ -1457,12 +1337,6 @@ def ring_flash_attention_uly_split_v4(
     v_bf16 = v.astype(jnp.bfloat16)
 
     if eff_persistent and ring_size == 2:
-        eff_rev_d2d = (
-            (attn_v4_rev_d2d_enabled() if rev_d2d is None else bool(rev_d2d))
-            and (uly_axis is not None)
-            and (uly_size == 2)
-        )
-        eff_rev_d2d_t = eff_rev_d2d and attn_v4_rev_d2d_t_enabled()
 
         def _pers_fixed(_: None) -> jax.Array:
             mk_u = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
@@ -1477,31 +1351,12 @@ def ring_flash_attention_uly_split_v4(
                 tail_lens=tail_lens,
                 score_scale=score_scale,
                 ring_axis=ring_axis,
-                uly_axis=uly_axis,
-                rev_d2d=eff_rev_d2d,
-                rev_d2d_t=eff_rev_d2d_t,
                 out_dtype=q.dtype,
                 disable_bounds_checks=disable_bounds_checks,
                 skip_device_barrier=skip_device_barrier,
                 interpret=interpret,
                 v4_config=cfg,
             )
-
-        def _maybe_rev_d2d(out_ring: jax.Array) -> jax.Array:
-            if not eff_rev_d2d:
-                return out_ring
-            assert uly_axis is not None
-            _, uh, head_dim_v, s_loc = out_ring.shape
-            out_u = lax.all_to_all(
-                out_ring[0].reshape(uly_size, uh // uly_size, head_dim_v, s_loc),
-                uly_axis,
-                split_axis=0,
-                concat_axis=0,
-                tiled=True,
-            )
-            if eff_rev_d2d_t:
-                return out_u.transpose(0, 1, 3, 2).reshape(1, uh, s_loc, head_dim_v)
-            return out_u.reshape(1, uh, head_dim_v, s_loc)
 
         def _direct_hybrid_lse_scan(_: None) -> jax.Array:
             from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
@@ -1551,7 +1406,7 @@ def ring_flash_attention_uly_split_v4(
                 if not is_last:
                     k_cur, v_cur = k_next, v_next
             assert o_acc is not None
-            return _maybe_rev_d2d(o_acc.astype(q.dtype))
+            return o_acc.astype(q.dtype)
 
         return lax.cond(all_fixed_global, _pers_fixed, _direct_hybrid_lse_scan, None)
 

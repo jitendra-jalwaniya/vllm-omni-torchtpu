@@ -856,7 +856,6 @@ def ring_flash_attention_uly_split_bhsd(
                     precomputed_stats_already_uly_exchanged
                 ),
                 fuse_final_norm=fuse_final_norm,
-                rev_d2d=False,
                 interpret=interpret,
             )
 
