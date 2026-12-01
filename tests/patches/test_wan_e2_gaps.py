@@ -363,7 +363,6 @@ def test_rope_cache_fix_and_preblock_flush(
     monkeypatch.setattr(WanTransformer3DModel, "load_weights", orig_load)
 
     monkeypatch.delenv(wan_hlo_glue.WAN_PATCH_EMBED_OPT_ENV, raising=False)
-    monkeypatch.delenv(wan_hlo_glue.WAN_PREEXPAND_ROPE_ENV, raising=False)
     monkeypatch.setenv(wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV, "1")
     monkeypatch.setenv(wan_hlo_glue.WAN_PREBLOCK_FLUSH_ENV, "1")
     wan_hlo_glue.patch_wan_hlo_glue()

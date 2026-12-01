@@ -32,7 +32,6 @@ from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
     WanTransformer3DModel,
 )
 
-from vllm_omni_torchtpu import rope as rope_mod
 from vllm_omni_torchtpu import wan_lane_pad
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
@@ -61,7 +60,6 @@ def test_wan_hlo_glue_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
     for env_var in (
         wan_hlo_glue.WAN_HLO_GLUE_ENV,
         wan_hlo_glue.WAN_PATCH_EMBED_OPT_ENV,
-        wan_hlo_glue.WAN_PREEXPAND_ROPE_ENV,
         wan_hlo_glue.WAN_LANE_PAD_CONTIGUOUS_ENV,
         wan_hlo_glue.WAN_CROSS_ATTN_F32_SCALARS_ENV,
         wan_hlo_glue.WAN_RING_PACKED_STATS_AR_ENV,
@@ -71,7 +69,6 @@ def test_wan_hlo_glue_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert not wan_hlo_glue.wan_hlo_glue_enabled()
     assert not wan_hlo_glue.wan_patch_embed_opt_enabled()
-    assert not wan_hlo_glue.wan_preexpand_rope_enabled()
     assert not wan_hlo_glue.wan_lane_pad_contiguous_enabled()
     assert not wan_hlo_glue.wan_cross_attn_f32_scalars_enabled()
     assert not wan_hlo_glue.wan_ring_packed_stats_ar_enabled()
@@ -84,116 +81,13 @@ def test_wan_hlo_glue_master_flag_and_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, "1")
-    monkeypatch.delenv(wan_hlo_glue.WAN_PREEXPAND_ROPE_ENV, raising=False)
     assert wan_hlo_glue.wan_patch_embed_opt_enabled()
-    assert not wan_hlo_glue.wan_preexpand_rope_enabled()
     assert wan_hlo_glue.wan_lane_pad_contiguous_enabled()
     assert wan_hlo_glue.wan_cross_attn_f32_scalars_enabled()
     assert wan_hlo_glue.wan_ring_packed_stats_ar_enabled()
 
     monkeypatch.setenv(wan_hlo_glue.WAN_PATCH_EMBED_OPT_ENV, "0")
-    monkeypatch.setenv(wan_hlo_glue.WAN_PREEXPAND_ROPE_ENV, "1")
     assert not wan_hlo_glue.wan_patch_embed_opt_enabled()
-    assert wan_hlo_glue.wan_preexpand_rope_enabled()
-
-
-def test_preexpanded_rope_parity_across_rotary_paths() -> None:
-    torch.manual_seed(7)
-    batch, seq, heads, head_dim = 1, 32, 4, 128
-    x = torch.randn(batch, seq, heads, head_dim, dtype=torch.bfloat16)
-    freqs = 1.0 / (10000.0 ** (torch.arange(0, head_dim, 2).float() / head_dim))
-    pos = torch.arange(seq, dtype=torch.float32).unsqueeze(-1)
-    angles = pos * freqs
-    freqs_cos = angles.cos().repeat_interleave(2, dim=-1).reshape(1, seq, 1, head_dim)
-    freqs_sin = angles.sin().repeat_interleave(2, dim=-1).reshape(1, seq, 1, head_dim)
-
-    cos_half = freqs_cos[..., 0::2].to(torch.bfloat16)
-    sin_half = freqs_sin[..., 1::2].to(torch.bfloat16)
-    cos_3d = rope_mod._repeat_pairs(
-        cos_half.reshape(1, seq, head_dim // 2)
-    ).contiguous()
-    sin_3d = rope_mod._repeat_pairs(
-        sin_half.reshape(1, seq, head_dim // 2)
-    ).contiguous()
-
-    # Check _table_3d accepts both half-dim 4D and pre-expanded 3D identically.
-    torch.testing.assert_close(
-        rope_mod._table_3d(cos_3d, seq, head_dim),
-        rope_mod._table_3d(cos_half, seq, head_dim),
-        rtol=0.0,
-        atol=0.0,
-    )
-    torch.testing.assert_close(
-        rope_mod._table_3d(sin_3d, seq, head_dim),
-        rope_mod._table_3d(sin_half, seq, head_dim),
-        rtol=0.0,
-        atol=0.0,
-    )
-
-    # Check RotaryEmbeddingWan.forward wrapper accepts pre-expanded 3D tables
-    # bit-identically to half-dim 4D tables.
-    fake_self = SimpleNamespace(
-        interleaved=True,
-        half_head_dim=True,
-        _forward_method=lambda *a: a[0],
-    )
-    out_half = rope_mod.rotary_embedding_wan_forward(fake_self, x, cos_half, sin_half)
-    out_full = rope_mod.rotary_embedding_wan_forward(fake_self, x, cos_3d, sin_3d)
-    torch.testing.assert_close(out_full, out_half, rtol=0.0, atol=0.0)
-
-
-def test_preexpand_rope_caching_and_diffuse_cleanup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, "1")
-    _reset_patches(monkeypatch)
-
-    seq = 12
-    head_dim = 16
-    rope_calls = [0]
-
-    class _FakeRope(nn.Module):
-        def forward(self, hidden_states: torch.Tensor):
-            rope_calls[0] += 1
-            cos = torch.ones((1, seq, 1, head_dim), dtype=torch.float32)
-            sin = torch.zeros((1, seq, 1, head_dim), dtype=torch.float32)
-            return cos, sin
-
-    model = SimpleNamespace(
-        config=SimpleNamespace(patch_size=(1, 2, 2)),
-        rope=_FakeRope(),
-        patch_embedding=None,
-        _cached_rope_resolution=None,
-        _cached_rope_emb=None,
-        _hidden_states_shape=None,
-    )
-    hidden = SimpleNamespace(
-        shape=(1, 4, 3, 4, 4),
-        dtype=torch.bfloat16,
-        device=SimpleNamespace(type="tpu"),
-        ndim=5,
-    )
-
-    with (
-        patch.object(wan_hlo_glue, "isinstance", lambda o, t: True, create=True),
-        patch.object(wan_hlo_glue, "synchronize_tensors"),
-    ):
-        wan_hlo_glue._maybe_preexpand_rope(model, hidden)
-        wan_hlo_glue._maybe_preexpand_rope(model, hidden)
-        wan_hlo_glue._maybe_preexpand_rope(model, hidden)
-
-    assert rope_calls[0] == 1
-    assert model._cached_rope_resolution == (3, 2, 2)
-    cos_3d, sin_3d = model._cached_rope_emb
-    assert cos_3d.shape == (1, seq, head_dim)
-    assert sin_3d.shape == (1, seq, head_dim)
-    assert cos_3d.dtype == torch.bfloat16
-    assert cos_3d.is_contiguous()
-    assert sin_3d.is_contiguous()
-
-    wan_hlo_glue._clear_hlo_glue_caches(model)
-    assert model._cached_rope_emb is None
-    assert model._cached_rope_resolution is None
 
 
 def test_wan_lane_pad_contiguous_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -310,7 +204,6 @@ def test_sp_frame_sliced_patch_embed_parity_and_fallback(
 
     _reset_patches(monkeypatch)
     monkeypatch.setenv(wan_hlo_glue.WAN_PATCH_EMBED_OPT_ENV, "1")
-    monkeypatch.setenv(wan_hlo_glue.WAN_PREEXPAND_ROPE_ENV, "0")
     monkeypatch.setenv(wan_hlo_glue.WAN_LANE_PAD_CONTIGUOUS_ENV, "1")
 
     torch.manual_seed(7)

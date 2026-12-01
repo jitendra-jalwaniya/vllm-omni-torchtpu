@@ -15,15 +15,12 @@
 
 Enabled via ``VLLM_OMNI_TPU_WAN_HLO_GLUE=1`` (default OFF) or individual flags:
 
-1. ``VLLM_OMNI_TPU_WAN_PATCH_EMBED_OPT`` (default follows ``WAN_HLO_GLUE``):
+``VLLM_OMNI_TPU_WAN_PATCH_EMBED_OPT`` (default follows ``WAN_HLO_GLUE``):
    Defers ``WanTransformer3DModel.patch_embedding`` (``kt=1``, zero temporal
    padding/dilation, ``stride == (1, kh, pw)``) to ``SequenceParallelSplitHook``
    so each SP rank runs ``Conv3d`` only on the latent frames overlapping its
    ``[g_start, g_end)`` shard (~5-6 frames instead of all 21 on Wan2.2 720p),
    eliminating full-volume SparseCore reformatting while remaining 0-ULP bit-exact.
-2. ``VLLM_OMNI_TPU_WAN_PREEXPAND_ROPE`` (default OFF; explicit opt-in only):
-   Precomputes and caches pair-repeated ``(1, S_local, D)`` RoPE tables once per
-   resolution on ``WanTransformer3DModel`` (kept off under ``WAN_HLO_GLUE=1``).
 """
 
 from __future__ import annotations
@@ -43,7 +40,6 @@ logger = init_logger(__name__)
 
 WAN_HLO_GLUE_ENV = "VLLM_OMNI_TPU_WAN_HLO_GLUE"
 WAN_PATCH_EMBED_OPT_ENV = "VLLM_OMNI_TPU_WAN_PATCH_EMBED_OPT"
-WAN_PREEXPAND_ROPE_ENV = "VLLM_OMNI_TPU_WAN_PREEXPAND_ROPE"
 WAN_LANE_PAD_CONTIGUOUS_ENV = "VLLM_OMNI_TPU_WAN_LANE_PAD_CONTIGUOUS"
 WAN_CROSS_ATTN_F32_SCALARS_ENV = "VLLM_OMNI_TPU_WAN_CROSS_ATTN_F32_SCALARS"
 WAN_RING_PACKED_STATS_AR_ENV = "VLLM_OMNI_TPU_RING_PACKED_STATS_AR"
@@ -53,7 +49,6 @@ WAN_PREBLOCK_FLUSH_ENV = "VLLM_OMNI_TPU_WAN_PREBLOCK_FLUSH"
 
 _PATCHED = "_tpu_wan_hlo_glue_patched"
 _SP_SHARD_PATCHED = "_tpu_wan_hlo_glue_sp_shard_patched"
-_ROPE_KEY_ATTR = "_tpu_preexpanded_rope_key"
 _ROPE_FIX_META_ATTR = "_tpu_rope_cache_meta"
 _PREBLOCK_FLUSH_HOOKED_ATTR = "_tpu_preblock_flush_hooked"
 
@@ -122,10 +117,6 @@ def wan_patch_embed_opt_enabled() -> bool:
     return _env_enabled(WAN_PATCH_EMBED_OPT_ENV, wan_hlo_glue_enabled())
 
 
-def wan_preexpand_rope_enabled() -> bool:
-    return _env_enabled(WAN_PREEXPAND_ROPE_ENV, False)
-
-
 def wan_lane_pad_contiguous_enabled() -> bool:
     return _env_enabled(WAN_LANE_PAD_CONTIGUOUS_ENV, wan_hlo_glue_enabled())
 
@@ -142,8 +133,6 @@ def _clear_hlo_glue_caches(model: Any, *, preserve_rope: bool = False) -> None:
     if model is None:
         return
     if not preserve_rope:
-        if hasattr(model, _ROPE_KEY_ATTR):
-            setattr(model, _ROPE_KEY_ATTR, None)
         if hasattr(model, _ROPE_FIX_META_ATTR):
             setattr(model, _ROPE_FIX_META_ATTR, None)
         if getattr(model, "_cached_rope_resolution", None) is not None:
@@ -381,50 +370,6 @@ def _maybe_wrap_patch_embedding(model: Any) -> None:
     conv.forward = _linear_patch_forward
 
 
-def _maybe_preexpand_rope(model: Any, hidden_states: Any) -> None:
-    if (
-        not isinstance(hidden_states, torch.Tensor)
-        or hidden_states.ndim != 5
-        or hidden_states.device.type != "tpu"
-        or hidden_states.dtype != torch.bfloat16
-    ):
-        return
-    rope_mod = getattr(model, "rope", None)
-    cfg = getattr(model, "config", None)
-    patch_size = getattr(cfg, "patch_size", None)
-    if rope_mod is None or patch_size is None or len(patch_size) != 3:
-        return
-    p_t, p_h, p_w = patch_size
-    _, _, num_frames, height, width = hidden_states.shape
-    res = (num_frames // p_t, height // p_h, width // p_w)
-    cache_key = (res, hidden_states.dtype, hidden_states.device)
-    if (
-        getattr(model, _ROPE_KEY_ATTR, None) == cache_key
-        and getattr(model, "_cached_rope_resolution", None) == res
-        and getattr(model, "_cached_rope_emb", None) is not None
-    ):
-        return
-
-    from vllm_omni_torchtpu.rope import _repeat_pairs
-
-    freqs_cos, freqs_sin = rope_mod(hidden_states)
-    cos_half = freqs_cos[..., 0::2].to(hidden_states.dtype)
-    sin_half = freqs_sin[..., 1::2].to(hidden_states.dtype)
-    s_local = cos_half.shape[1]
-    cos_3d = _repeat_pairs(
-        cos_half.reshape(cos_half.shape[0], s_local, -1)
-    ).contiguous()
-    sin_3d = _repeat_pairs(
-        sin_half.reshape(sin_half.shape[0], s_local, -1)
-    ).contiguous()
-    if hidden_states.device.type == "tpu":
-        synchronize_tensors([cos_3d, sin_3d], wait=False)
-    model._cached_rope_resolution = res
-    model._hidden_states_shape = hidden_states.shape
-    model._cached_rope_emb = (cos_3d, sin_3d)
-    setattr(model, _ROPE_KEY_ATTR, cache_key)
-
-
 def _rope_resolution_for_hidden_states(
     model: Any, hidden_states: Any
 ) -> tuple[int, int, int] | None:
@@ -471,12 +416,9 @@ def _maybe_wrap_preblock_flush(model: Any) -> None:
 def patch_wan_hlo_glue() -> None:
     """Install opt-in Wan2.2 DiT HLO glue cleanups and SP-local slicing."""
     use_patch_embed = wan_patch_embed_opt_enabled()
-    use_preexpand_rope = wan_preexpand_rope_enabled()
     rope_fix_mode = wan_rope_cache_fix_mode()
     use_preblock_flush = wan_preblock_flush_enabled()
-    if not (
-        use_patch_embed or use_preexpand_rope or rope_fix_mode or use_preblock_flush
-    ):
+    if not (use_patch_embed or rope_fix_mode or use_preblock_flush):
         return
 
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
@@ -506,9 +448,7 @@ def patch_wan_hlo_glue() -> None:
                 if use_patch_embed:
                     _maybe_wrap_patch_embedding(self)
                     defer = True
-                if use_preexpand_rope:
-                    _maybe_preexpand_rope(self, hidden_states)
-                elif active_rope_mode:
+                if active_rope_mode:
                     res = _rope_resolution_for_hidden_states(self, hidden_states)
                     if res is not None:
                         rope_meta = (
@@ -591,10 +531,9 @@ def patch_wan_hlo_glue() -> None:
         Wan22Pipeline.diffuse = _clearing_diffuse  # type: ignore[method-assign]
 
     logger.info(
-        "Applied TPU patch: Wan2.2 HLO glue (patch_embed=%s, preexpand_rope=%s, "
+        "Applied TPU patch: Wan2.2 HLO glue (patch_embed=%s, "
         "rope_cache_fix=%s, preblock_flush=%s).",
         use_patch_embed,
-        use_preexpand_rope,
         rope_fix_mode or "off",
         use_preblock_flush,
     )
