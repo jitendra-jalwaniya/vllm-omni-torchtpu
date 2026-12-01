@@ -17,6 +17,7 @@ import pytest
 import torch
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+    ColumnParallelGELU,
     WanCrossAttention,
     WanTimeTextImageEmbedding,
     WanTransformer3DModel,
@@ -39,6 +40,14 @@ def _reset_patches(monkeypatch):
     monkeypatch.setattr(WanCrossAttention, "forward", _UPSTREAM_CROSS_FORWARD)
     monkeypatch.setattr(Wan22Pipeline, "predict_noise", _UPSTREAM_PREDICT_NOISE)
     monkeypatch.setattr(Wan22Pipeline, "diffuse", _UPSTREAM_DIFFUSE)
+    # The hub installs the FFN GELU fusion fence unconditionally and it calls a
+    # TPU-only barrier op. These tests run the tiny model on CPU tensors, so
+    # they need the upstream GELU forward the fence wraps.
+    monkeypatch.setattr(
+        ColumnParallelGELU,
+        "forward",
+        getattr(ColumnParallelGELU, "_tpu_orig_forward", ColumnParallelGELU.forward),
+    )
 
 
 def _setup_tiny_transformer_env(monkeypatch):
