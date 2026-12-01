@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for Window 3 exact-math non-DiT and DiT step-gap optimizations."""
+"""Unit tests for exact-math non-DiT and DiT step-gap optimizations."""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def test_e2_gap_flags_default_off_and_master_override(
     ):
         monkeypatch.delenv(env, raising=False)
 
-    # Legacy master flags MUST NOT auto-enable Window 3 E2 gap features.
+    # Existing opt-in master flags MUST NOT auto-enable E2-gaps features.
     monkeypatch.setenv(wan_nondit_dispatch.WAN_NONDIT_OPT_ENV, "1")
     monkeypatch.setenv(wan_hlo_glue.WAN_HLO_GLUE_ENV, "1")
     monkeypatch.setenv(ipc_patches._FAST_U8_D2H_ENV, "1")
@@ -81,7 +81,7 @@ def test_e2_gap_flags_default_off_and_master_override(
     assert wan_hlo_glue.wan_preblock_flush_enabled() is False
     assert ipc_patches._direct_planar_video_ipc_enabled() is False
 
-    # Window 3 master flag enables defaults, while individual =0 disables cleanly.
+    # Master flag enables defaults, while individual =0 disables cleanly.
     monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
     assert wan_nondit_dispatch._umt5_bias_mode() == "cache"
     assert wan_nondit_dispatch._flag_enabled(

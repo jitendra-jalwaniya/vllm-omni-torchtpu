@@ -497,7 +497,7 @@ def test_o2_cross_process_spawn_roundtrip_and_cleanup(
         assert r0["shape"] == tuple(t0.shape)
         assert pool._slots[0].is_free()
 
-        # Request 1 (held) + Request 2 (held) + Request 3 (spills to O2a):
+        # Request 1 (held) + Request 2 (held) + Request 3 (one-shot fallback):
         # all 3 held simultaneously in parent with zero corruption!
         held_refs = []
         for idx in range(3):
@@ -533,7 +533,7 @@ def test_o2_cross_process_spawn_roundtrip_and_cleanup(
 
 
 def test_o1_and_o2_bit_exact_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify 0-ULP bit-exact O1, O2, and O1+O2 on real TPU hardware when available."""
+    """Verify 0-ULP bit-exact fast uint8 D2H and pooled SHM paths on TPU."""
     try:
         import torch_tpu  # noqa: F401
     except ImportError:
@@ -571,7 +571,7 @@ def test_o1_and_o2_bit_exact_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
         assert len(pool._slots) == 0
         assert torch.equal(diffusion_ipc._tensor_from_shm(h_default), ref_default)
 
-        # 1. O1 standalone (VLLM_OMNI_TPU_FAST_U8_D2H=1, O2 OFF)
+        # 1. Fast uint8 D2H standalone (VLLM_OMNI_TPU_FAST_U8_D2H=1, pool OFF)
         monkeypatch.setenv("VLLM_OMNI_TPU_FAST_U8_D2H", "1")
         monkeypatch.delenv("VLLM_OMNI_TPU_ZERO_COPY_SHM_IPC", raising=False)
         for shape in ((1, 4, 32, 64, 3), (1, 4, 128, 256, 3), (1, 4, 32, 64, 4)):
@@ -584,7 +584,7 @@ def test_o1_and_o2_bit_exact_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
                 unpacked = ipc_patches.unpack_i32_to_u8(packed.cpu(), shape)
             assert torch.equal(unpacked, ref)
 
-        # 2. O1 + O2 stacked via _pack_tensor_if_large (> 1 MB uint8 tensor):
+        # 2. Fast uint8 D2H + pooled SHM via _pack_tensor_if_large (> 1 MB):
         #    tensor created inside inference_mode(), packed outside (matches WorkerProc).
         monkeypatch.setenv("VLLM_OMNI_TPU_FAST_U8_D2H", "1")
         monkeypatch.setenv("VLLM_OMNI_TPU_ZERO_COPY_SHM_IPC", "1")
@@ -603,7 +603,7 @@ def test_o1_and_o2_bit_exact_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
         gc.collect()
         assert pool._slots[0].is_free()
 
-        # 3. O2 standalone on bfloat16 (> 1 MB) inside inference_mode().
+        # 3. Pooled SHM standalone on bfloat16 (> 1 MB) inside inference_mode().
         bf16_ref = torch.randn((1, 4, 256, 512), dtype=torch.bfloat16)
         with torch.inference_mode():
             bf16_tpu = bf16_ref.to(device)

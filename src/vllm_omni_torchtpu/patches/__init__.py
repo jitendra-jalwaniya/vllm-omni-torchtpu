@@ -141,9 +141,10 @@ def apply_omni_model_specific_patches() -> None:
     from vllm_omni_torchtpu.wan_block_boundary import patch_wan_block_boundary
 
     patch_wan_block_boundary()
-    # Opt-in Track D megakernels: after wan_block_boundary (which replaces
-    # WanTransformerBlock.forward) and before _patch_wan_fused_norm_adaln
-    # (which wraps norm1/2/3 and delegates to the active block forward).
+    # Opt-in output-projection and cross-attention megakernels: after
+    # wan_block_boundary (which replaces WanTransformerBlock.forward) and before
+    # _patch_wan_fused_norm_adaln (which wraps norm1/2/3 and delegates to the
+    # active block forward).
     from vllm_omni_torchtpu.kernels.megakernels.oproj_xattn import (
         patch_wan_mk_oproj_xattn,
     )
@@ -156,7 +157,7 @@ def apply_omni_model_specific_patches() -> None:
     patch_wan_fused_cross_attn()
     # Opt-in (VLLM_OMNI_TPU_WAN_CACHE_CROSS_ATTN_KV); a no-op when unset.
     # Registered before _patch_wan_cross_attn_norm_opt so optional to_q
-    # barriers wrap outside cached cross-attention forward (#393).
+    # barriers wrap outside cached cross-attention forward.
     from vllm_omni_torchtpu.wan_cross_kv_cache import patch_wan_cross_attn_kv_cache
 
     patch_wan_cross_attn_kv_cache()
@@ -169,7 +170,7 @@ def apply_omni_model_specific_patches() -> None:
     except Exception as exc:  # pragma: no cover - optional megakernel hook
         logger.warning("Skipping Wan MK-QKV patch due to import/init error: %s", exc)
     _patch_wan_fused_norm_adaln()
-    # Track E opt-in hooks (all default OFF when env vars are unset):
+    # Opt-in cross-attention subblock, batch text encode, and non-DiT/HLO glue:
     from vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock import (
         patch_wan_cross_attn_subblock,
     )
@@ -185,10 +186,9 @@ def apply_omni_model_specific_patches() -> None:
     patch_wan_nondit_dispatch()
     patch_wan_hlo_glue()
     patch_wan_cross_attn_subblock()
-    # Opt-in Track B1/B2/B3 (VLLM_OMNI_TPU_WAN_MK_FFN / WAN_KN_PACK); a no-op
-    # when unset. Registered outermost on WanTransformerBlock.forward so
-    # KN_PACK materializes _tpu_weight_kn_2d before inner block hooks run and
-    # MK_FFN's norm3 stand-in wins.
+    # Opt-in FFN megakernel (VLLM_OMNI_TPU_WAN_MK_FFN); a no-op when unset.
+    # Registered outermost on WanTransformerBlock.forward so its norm3
+    # stand-in runs outside inner block hooks.
     from vllm_omni_torchtpu.wan_ffn_megakernel import patch_wan_ffn_megakernel
 
     patch_wan_ffn_megakernel()
