@@ -1390,7 +1390,6 @@ def ring_flash_attention_uly_split_v4(
                     mk=mk_2d,
                     scale=scale,
                     kv_seq_len=kv_seq_len,
-                    uniform_fixed_m=False,
                     qk_prescaled=use_prescale,
                     disable_bounds_checks=disable_bounds_checks,
                     skip_device_barrier=skip_device_barrier,

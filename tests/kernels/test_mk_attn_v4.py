@@ -406,7 +406,6 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
         has_precomputed_stats=True,
         qkv_already_uly_exchanged=True,
         native_uly_split=True,
-        fuse_final_norm=True,
     )
     assert "_v4" in str(getattr(op_v4_qx, "name", op_v4_qx)) or callable(op_v4_qx)
 
@@ -431,7 +430,6 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
                 sti[0, 0, 0], "uly", split_axis=0, concat_axis=0, tiled=False
             )[None],
             precomputed_stats_already_uly_exchanged=True,
-            fuse_final_norm=True,
             interpret=ip_fast,
         )[None, None],
         qkv_sc,
