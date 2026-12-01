@@ -97,7 +97,12 @@ def _cpu_residual_fn(
         scale_factor = 1.0 / math.sqrt(q32.shape[-1]) if scale is None else scale
         score_scale = scale_factor * LOG2_E
 
-    scores = jnp.einsum("bhqd,bhkd->bhqk", q32, k32) * score_scale
+    # HIGHEST: on TPU the default precision runs these f32 matmuls in bf16 on
+    # the MXU, which is not the exact f32 model the parity checks compare to.
+    scores = (
+        jnp.einsum("bhqd,bhkd->bhqk", q32, k32, precision=jax.lax.Precision.HIGHEST)
+        * score_scale
+    )
     if kv_seq_len is not None and kv_seq_len < k32.shape[2]:
         k_idx = jnp.arange(k32.shape[2])[None, None, None, :]
         scores = jnp.where(k_idx < kv_seq_len, scores, -1e30)
@@ -116,7 +121,7 @@ def _cpu_residual_fn(
 
     p = jnp.exp2(scores - m)
     l = jnp.sum(p, axis=-1, keepdims=True)
-    o_un = jnp.einsum("bhqk,bhkd->bhqd", p, v32)
+    o_un = jnp.einsum("bhqk,bhkd->bhqd", p, v32, precision=jax.lax.Precision.HIGHEST)
     return o_un, m, l
 
 

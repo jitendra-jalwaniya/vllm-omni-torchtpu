@@ -45,9 +45,24 @@ from vllm_omni_torchtpu.ring_ulysses_bhsd import (
     _ring_ulysses_attention_op,
 )
 
-pytestmark = pytest.mark.skipif(
-    len(jax.devices()) < 8,
-    reason="Requires 8 virtual CPU devices (--xla_force_host_platform_device_count=8).",
+
+def _num_cpu_devices() -> int:
+    try:
+        return len(jax.devices("cpu"))
+    except RuntimeError:  # CPU backend disabled, e.g. JAX_PLATFORMS=tpu.
+        return 0
+
+
+# The kernel tests below run Pallas in interpret mode inside ``shard_map`` on an
+# 8-device CPU mesh. That only works with CPU as the default backend: on a TPU
+# host the interpreter's io_callback fails the StableHLO sharding verifier, and a
+# CPU mesh next to a TPU default backend is rejected by pltpu's device-kind check.
+requires_8_cpu_devices = pytest.mark.skipif(
+    jax.default_backend() != "cpu" or _num_cpu_devices() < 8,
+    reason=(
+        "Requires the CPU backend with 8 virtual devices "
+        "(JAX_PLATFORMS=cpu, --xla_force_host_platform_device_count=8)."
+    ),
 )
 
 OUTER = 2
@@ -61,7 +76,7 @@ KV_SEQ_LEN = S_LOCAL * ULY - 88
 
 @functools.cache
 def _mesh() -> Mesh:
-    devs = np.array(jax.devices()[:8]).reshape(OUTER, RING, ULY)
+    devs = np.array(jax.devices("cpu")[:8]).reshape(OUTER, RING, ULY)
     return Mesh(devs, ("batch", "ring", "uly"))
 
 
@@ -223,6 +238,7 @@ def test_block_kv_override(monkeypatch):
     )
 
 
+@requires_8_cpu_devices
 @pytest.mark.parametrize(
     "cfg_kwargs",
     [
@@ -265,6 +281,7 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
     assert float(diff.max()) < 1e-2
 
 
+@requires_8_cpu_devices
 def test_v4_branch0_race_free_vs_f64():
     # Gate-failing head -> branch_0 fallback, with race detection + float64 oracle.
     q, k, v = _make_qkv(heads=2, outlier_heads=(1,), partial_tile_only=True, seed=19)
@@ -302,6 +319,7 @@ def test_v4_branch0_race_free_vs_f64():
     assert float(diff_f64.max()) < 2e-2
 
 
+@requires_8_cpu_devices
 def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     # precomputed_stats_already_uly_exchanged + dispatch.
     q, k, v = _make_qkv(heads=2, seed=41)
@@ -367,6 +385,13 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     assert attn_v4_enabled() is True
 
     # Ensure op_name includes _v4 and _qx so jax_op cache keys never collide.
+    # Building the op asks torch_tpu for the process-group mesh, which needs
+    # torch.distributed; hand it the test's mesh instead.
+    import torch
+
+    monkeypatch.setattr(
+        torch.tpu.pallas, "get_pallas_mesh", lambda **_: _mesh(), raising=True
+    )
     _ring_ulysses_attention_op.cache_clear()
     op_v4_qx = _ring_ulysses_attention_op(
         OUTER,
