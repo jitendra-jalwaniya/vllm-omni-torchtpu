@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU parity, 2D Ring/Ulysses boundary, and TPU StableHLO tests for Track C."""
+"""CPU parity, 2D Ring/Ulysses, and TPU StableHLO tests for fused QKV+RoPE+D2D."""
 
 from __future__ import annotations
 

@@ -1046,7 +1046,7 @@ def get_qkv_rope_d2d_op(
     use_v5: bool = False,
     use_v6: bool = False,
 ) -> Any:
-    """Build cached ``torch.tpu.pallas.jax_op`` for Track C fused QKV+RoPE+D2D."""
+    """Build cached ``torch.tpu.pallas.jax_op`` for fused QKV+RoPE+D2D."""
     from torch.tpu import pallas
 
     mesh = pallas.get_pallas_mesh(
@@ -1286,7 +1286,7 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 
 def wan_mk_qkv_enabled() -> bool:
-    """Whether the Track C fused QKV+RoPE+D2D megakernel is enabled."""
+    """Whether the fused QKV+RoPE+D2D megakernel is enabled."""
     return _env_flag(WAN_MK_QKV_ENV, False)
 
 
@@ -1301,7 +1301,7 @@ def wan_mk_qkv_v5_enabled() -> bool:
 
 
 def wan_mk_qkv_v6_enabled() -> bool:
-    """Whether Track C v6 LLO-tuned balanced cross-stage Q->K->V kernel is enabled."""
+    """Whether the LLO-tuned balanced cross-stage Q->K->V kernel is enabled."""
     return _env_flag(WAN_MK_QKV_V6_ENV, False)
 
 
@@ -1332,7 +1332,7 @@ def can_use_mk_qkv(
     rotary_emb: Any = None,
     attn_metadata: Any = None,
 ) -> bool:
-    """Return True when Track C fused LN1+QKV+RoPE+D2D applies cleanly."""
+    """Return True when fused LN1+QKV+RoPE+D2D applies cleanly."""
     if not wan_mk_qkv_enabled():
         return False
     if getattr(getattr(hidden_states, "device", None), "type", None) != "tpu":
@@ -1524,7 +1524,7 @@ def wan_self_attention_mk_qkv(
 
 
 def patch_wan_mk_qkv() -> None:
-    """Install Track C fused LN1+QKV+RoPE+D2D hook when WAN_MK_QKV is enabled.
+    """Install fused LN1+QKV+RoPE+D2D hook when WAN_MK_QKV is enabled.
 
     When ``VLLM_OMNI_TPU_WAN_BLOCK_BOUNDARY=1``, ``wan_block_boundary.py`` owns
     ``WanTransformerBlock.forward`` and invokes ``wan_self_attention_mk_qkv``
