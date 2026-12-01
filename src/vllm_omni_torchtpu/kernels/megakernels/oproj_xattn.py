@@ -25,7 +25,7 @@ Opt-in runtime hook (off by default):
   reverse-A2A, ``to_out_self`` and the gated residual1 as one ``jax_op``
   ending in ``MK-OPROJ-REVA2A`` (the QKV projection joins the same op when
   ``VLLM_OMNI_TPU_WAN_MK_QKV=1``). ``norm2 + attn2 + residual2`` stay on the
-  regular module path. ``VLLM_OMNI_TPU_WAN_MK_OPROJ_REVA2A=1`` is an alias.
+  regular module path.
 """
 
 from __future__ import annotations
@@ -63,17 +63,12 @@ LN_SUB_ROWS = 64
 _TN_DIM_NUMBERS = (((0,), (0,)), ((), ()))
 _KN_T_DIM_NUMBERS = (((0,), (1,)), ((), ()))  # (K, M) x (N, K) -> (M, N)
 
-WAN_MK_OPROJ_REVA2A_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_REVA2A"
 WAN_MK_OPROJ_XATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN"
 _BLOCK_PATCHED = "_tpu_wan_mk_oproj_xattn_patched"
 
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def wan_mk_oproj_reva2a_enabled() -> bool:
-    return _env_flag(WAN_MK_OPROJ_REVA2A_ENV)
 
 
 def wan_mk_oproj_xattn_enabled() -> bool:
@@ -943,9 +938,7 @@ def _get_linear_weight_and_bias(
 
 def patch_wan_mk_oproj_xattn() -> None:
     """Install the opt-in output-projection hook on ``WanTransformerBlock``."""
-    use_reva2a = wan_mk_oproj_reva2a_enabled()
-    use_full = wan_mk_oproj_xattn_enabled()
-    if not (use_reva2a or use_full):
+    if not wan_mk_oproj_xattn_enabled():
         return
 
     from vllm_omni.diffusion.attention.backends.abstract import (
@@ -1040,8 +1033,7 @@ def patch_wan_mk_oproj_xattn() -> None:
         used_reva2a = False
         o1_kn: bool | None = None
         if (
-            (use_reva2a or use_full)
-            and hidden_states.device.type == "tpu"
+            hidden_states.device.type == "tpu"
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.ndim == 3
             and hidden_states.shape[0] == 1
@@ -1272,7 +1264,4 @@ def patch_wan_mk_oproj_xattn() -> None:
 
     setattr(_mk_oproj_xattn_block_forward, _BLOCK_PATCHED, True)
     WanTransformerBlock.forward = _mk_oproj_xattn_block_forward
-    logger.info(
-        "Applied TPU patch: MK-OPROJ-XATTN (reva2a=%s).",
-        use_reva2a or use_full,
-    )
+    logger.info("Applied TPU patch: MK-OPROJ-XATTN.")
