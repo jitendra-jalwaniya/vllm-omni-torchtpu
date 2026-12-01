@@ -11,9 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Track D TPU v7x megakernels: Reverse-Ulysses O_proj1 -> Cross-Attention chain.
+"""TPU v7x megakernels: Reverse-Ulysses O_proj1 -> Cross-Attention chain.
 
-Provides three composable, 100%-math-exact (BF16/FP32) Pallas Mosaic TPU
+Provides two composable, 100%-math-exact (BF16/FP32) Pallas Mosaic TPU
 kernels wrapped via ``torch.tpu.pallas.jax_op``:
 
 1. ``xattn_chain_bshd`` (``MK-XATTN-CHAIN``):
@@ -25,17 +25,14 @@ kernels wrapped via ``torch.tpu.pallas.jax_op``:
    over ``("batch", "ring", "uly")`` (where ``uly`` peers sit on the same v7x
    chip) with ``to_out_self`` and ``gated residual1``, overlapping peer D2D
    transfers behind local-half MXU projection compute.
-3. ``oproj_xattn_fused`` (``MK-OPROJ-XATTN``):
-   Unifies both into a single ``pallas_call`` per block so ``x_res1`` stays in
-   VMEM between ``to_out_self + gated residual1`` and ``LN2 -> cross_Q -> ...``.
 
 Opt-in runtime hooks (off by default):
 - ``VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN=1``: routes ``WanTransformerBlock``'s
   ``norm2 + attn2 + residual2`` through ``MK-XATTN-CHAIN``.
-- ``VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN=1``: routes ``attn1`` reverse-A2A +
-  ``to_out_self + gated residual1 + norm2 + attn2 + residual2`` through
-  ``MK-OPROJ-XATTN`` (or ``MK-OPROJ-REVA2A + MK-XATTN-CHAIN`` when
-  ``VLLM_OMNI_TPU_WAN_MK_OPROJ_SPLIT=1``).
+- ``VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN=1``: runs ``attn1`` ring attention,
+  reverse-A2A, ``to_out_self`` and the gated residual1 as one ``jax_op``
+  ending in ``MK-OPROJ-REVA2A`` (the QKV projection joins the same op when
+  ``VLLM_OMNI_TPU_WAN_MK_QKV=1``).
 """
 
 from __future__ import annotations
@@ -81,7 +78,6 @@ WAN_MK_XATTN_CHAIN_ENV = "VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN"
 WAN_MK_TO_OUT_RES2_ENV = "VLLM_OMNI_TPU_WAN_MK_TO_OUT_RES2"
 WAN_MK_OPROJ_REVA2A_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_REVA2A"
 WAN_MK_OPROJ_XATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN"
-WAN_MK_OPROJ_SPLIT_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_SPLIT"
 _BLOCK_PATCHED = "_tpu_wan_mk_oproj_xattn_patched"
 
 
